@@ -16,7 +16,8 @@ export interface WorkshopPriceBreakdownProps {
 }
 
 /**
- * The booking's lines exactly as checkout charges them: list price x guests, Early Bird, at most
+ * The booking's lines exactly as checkout charges them: list price x guests (or one line per
+ * price option chosen, quote.optionLines), Early Bird, at most
  * one offer, the service fee and the total, all from one computeQuote result. Per-person x
  * guests is the LIST price on purpose: Early Bird is rounded down on the whole subtotal, so a
  * discounted per-person figure times the guests could differ from the charge by a rupee or more.
@@ -28,15 +29,39 @@ export default function WorkshopPriceBreakdown({
     codeInPrice,
     onRemoveCode,
 }: WorkshopPriceBreakdownProps) {
+    const optionLines = quote.optionLines ?? [];
     return (
         <div className="space-y-3">
-            <div className="flex justify-between gap-3 text-sm font-inter">
-                <span className="text-dark-secondary">
-                    {formatCurrency(quote.listUnitPrice)} &times; {quote.guests}{" "}
-                    {quote.guests === 1 ? "guest" : "guests"}
-                </span>
-                <span className="font-medium text-dark">{formatCurrency(quote.listSubtotal)}</span>
-            </div>
+            {optionLines.length > 0 ? (
+                // Price options: one line per option chosen, e.g. "2 × With sugar  ₹2,400".
+                optionLines.map((line) => (
+                    <div
+                        key={line.id}
+                        className="flex justify-between gap-3 text-sm font-inter"
+                        data-testid="price-option-line"
+                    >
+                        <span className="min-w-0 text-dark-secondary">
+                            {line.guests} &times; {line.label}
+                            <span className="ml-1 text-xs text-dark-muted">
+                                ({formatCurrency(line.price)} each)
+                            </span>
+                        </span>
+                        <span className="shrink-0 font-medium text-dark">
+                            {formatCurrency(line.amount)}
+                        </span>
+                    </div>
+                ))
+            ) : (
+                <div className="flex justify-between gap-3 text-sm font-inter">
+                    <span className="text-dark-secondary">
+                        {formatCurrency(quote.listUnitPrice)} &times; {quote.guests}{" "}
+                        {quote.guests === 1 ? "guest" : "guests"}
+                    </span>
+                    <span className="font-medium text-dark">
+                        {formatCurrency(quote.listSubtotal)}
+                    </span>
+                </div>
+            )}
             {quote.earlyBirdDiscount > 0 && (
                 <div className="flex justify-between gap-3 text-sm font-inter text-emerald-700">
                     <span className="min-w-0">{earlyBirdLabel || "Early bird"}</span>

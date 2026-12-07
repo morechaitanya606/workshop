@@ -207,6 +207,120 @@ describe("POST /api/bookings/checkout", () => {
         expect(requireAuthenticatedUser).toHaveBeenCalledWith(request);
     });
 
+    describe("price options", () => {
+        const options = [
+            { id: "sugar", label: "With sugar", price: 1200 },
+            { id: "nosugar", label: "Without sugar", price: 1000 },
+        ];
+
+        function setup(priceOptionCounts: unknown) {
+            const holdBuilder = createQueryBuilder({
+                data: {
+                    id: "11111111-1111-4111-8111-111111111111",
+                    workshop_id: "workshop-1",
+                    user_id: "user-1",
+                    guests: 3,
+                    status: "active",
+                    expires_at: "2099-05-10T12:15:00.000Z",
+                    price_option_counts: priceOptionCounts,
+                    workshop: {
+                        id: "workshop-1",
+                        title: "Sourdough Bread",
+                        price: 1000,
+                        seats_remaining: 8,
+                        date: "2099-05-10",
+                        time: "11:00",
+                        price_options: options,
+                    },
+                },
+                error: null,
+            });
+            const serviceClient = {
+                from: vi.fn((table: string) => {
+                    if (table === "booking_holds") return { select: vi.fn(() => holdBuilder) };
+                    if (table === "platform_settings" || table === "coupons") return tableChain([]);
+                    throw new Error(`Unexpected table ${table}`);
+                }),
+            };
+            const razorpay = {
+                orders: {
+                    create: vi.fn().mockImplementation(async (input: { amount: number }) => ({
+                        id: "order_opt",
+                        amount: input.amount,
+                        currency: "INR",
+                    })),
+                },
+            };
+            vi.mocked(requireAuthenticatedUser).mockResolvedValue({
+                ok: true,
+                user: { id: "user-1" } as any,
+                accessToken: "token",
+            });
+            vi.mocked(assertRateLimit).mockResolvedValue({ ok: true } as any);
+            vi.mocked(requireSupabaseService).mockReturnValue({
+                ok: true,
+                client: serviceClient as any,
+            });
+            vi.mocked(ensureWorkshopSeededFromMock).mockResolvedValue(true);
+            vi.mocked(getRazorpayServerClient).mockReturnValue(razorpay as any);
+            return { razorpay };
+        }
+
+        function orderRequest() {
+            return new NextRequest("http://localhost/api/bookings/checkout", {
+                method: "POST",
+                body: JSON.stringify({
+                    holdId: "11111111-1111-4111-8111-111111111111",
+                    workshopId: "workshop-1",
+                    firstName: "Chait",
+                    lastName: "Tester",
+                    email: "chait@example.com",
+                    phone: "9876543210",
+                }),
+            });
+        }
+
+        it("charges each seat its option's price, from the counts stored on the hold", async () => {
+            const { razorpay } = setup({ sugar: 2, nosugar: 1 });
+
+            const response = await POST(orderRequest());
+            const body = await response.json();
+
+            expect(response.status).toBe(200);
+            // 2 x 1200 + 1 x 1000 + 99 service fee = 3499
+            expect(razorpay.orders.create).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    amount: 349900,
+                    notes: expect.objectContaining({
+                        listSubtotal: "3400",
+                        total: "3499",
+                        priceOptions: "sugar:2,nosugar:1",
+                    }),
+                })
+            );
+            expect(body.quote.listSubtotal).toBe(3400);
+            expect(body.quote.optionLines).toEqual([
+                { id: "sugar", label: "With sugar", price: 1200, guests: 2, amount: 2400 },
+                { id: "nosugar", label: "Without sugar", price: 1000, guests: 1, amount: 1000 },
+            ]);
+        });
+
+        it.each([
+            ["no choice on the hold", null],
+            ["a choice for fewer seats than held", { sugar: 2 }],
+            ["an option that no longer exists", { sugar: 2, gone: 1 }],
+        ])("refuses the order (no money moved) with %s", async (_name, counts) => {
+            const { razorpay } = setup(counts);
+
+            const response = await POST(orderRequest());
+            const body = await response.json();
+
+            expect(response.status).toBe(409);
+            expect(String(body.code)).toMatch(/^PRICE_OPTION_/);
+            expect(razorpay.orders.create).not.toHaveBeenCalled();
+        });
+    });
+
     it("creates a Razorpay order for a valid seat hold", async () => {
         const holdBuilder = createQueryBuilder({
             data: {
@@ -297,6 +411,7 @@ describe("POST /api/bookings/checkout", () => {
                 expiresAt: "2099-05-10T12:15:00.000Z",
             },
             quote: {
+                optionLines: [],
                 listSubtotal: 3000,
                 earlyBirdDiscount: 0,
                 couponDiscount: 0,

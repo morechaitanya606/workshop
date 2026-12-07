@@ -9,6 +9,8 @@ export type ConfirmedBooking = {
         time?: string;
         cover_image?: string;
     };
+    /** The price options bought ([{label, price, guests, amount}]), when the server sends them. */
+    price_options?: unknown;
 };
 
 /**

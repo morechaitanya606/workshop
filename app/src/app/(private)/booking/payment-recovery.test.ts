@@ -130,6 +130,38 @@ describe("payment recovery storage", () => {
             null
         );
     });
+
+    it("keeps the price options bought with the confirmed booking", () => {
+        const storage = memoryStorage();
+        saveConfirmedBooking(
+            storage,
+            {
+                workshopId: "bread-1",
+                holdId: "hold-2",
+                guests: 3,
+                attendeeName: "Asha Rao",
+                optionSummary: "2 × With sugar, 1 × Without sugar",
+                booking: { id: "booking-2", total: 3499 },
+            },
+            NOW
+        );
+        expect(findConfirmedBooking(storage, "hold-2", NOW)?.optionSummary).toBe(
+            "2 × With sugar, 1 × Without sugar"
+        );
+        // Older saves have none.
+        saveConfirmedBooking(
+            storage,
+            {
+                workshopId: "pottery-1",
+                holdId: "hold-3",
+                guests: 1,
+                attendeeName: "Asha Rao",
+                booking: { id: "booking-3", total: 2098 },
+            },
+            NOW
+        );
+        expect(findConfirmedBooking(storage, "hold-3", NOW)).not.toHaveProperty("optionSummary");
+    });
 });
 
 describe("classifyConfirmFailure", () => {

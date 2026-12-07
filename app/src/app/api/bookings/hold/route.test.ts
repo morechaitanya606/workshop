@@ -60,20 +60,36 @@ vi.mock("@/lib/cached-reads", () => ({
 
 /**
  * The service client with the "closed_workshop_ids" read answered by `closedRead` (no row by
- * default: nothing closed); every other table goes to the test's own `from`.
+ * default: nothing closed) and the workshop's price-options read by `priceOptionsRead` (no
+ * options by default); every other read goes to the test's own `from`, in order.
  */
 function withClosedList<T extends { from: (table: string) => unknown }>(
     client: T,
-    closedRead: { data: unknown; error: unknown } = { data: null, error: null }
+    closedRead: { data: unknown; error: unknown } = { data: null, error: null },
+    priceOptionsRead: { data: unknown; error: unknown } = {
+        data: { price_options: [] },
+        error: null,
+    }
 ): T {
-    const from = client.from;
+    const from = client.from as (table: string) => { select: (columns?: string) => unknown };
     return {
         ...client,
-        from: vi.fn((table: string) =>
-            table === "platform_settings"
-                ? { select: vi.fn(() => createQueryBuilder(closedRead)) }
-                : from(table)
-        ),
+        from: vi.fn((table: string) => {
+            if (table === "platform_settings") {
+                return { select: vi.fn(() => createQueryBuilder(closedRead)) };
+            }
+            if (table === "workshops") {
+                // The test's own `from` is only consumed for the reads it set up.
+                return {
+                    select: vi.fn((columns?: string) =>
+                        columns === "price_options"
+                            ? createQueryBuilder(priceOptionsRead)
+                            : from(table).select(columns)
+                    ),
+                };
+            }
+            return from(table);
+        }),
     };
 }
 
@@ -207,7 +223,8 @@ describe("POST /api/bookings/hold", () => {
 
         expect(response.status).toBe(200);
         expect(body).toEqual({
-            hold: holdRecord,
+            hold: { ...holdRecord, price_option_counts: null },
+            priceOptions: [],
             holdDurationMinutes: 8,
         });
         expect(serviceClient.rpc).toHaveBeenCalledWith("create_booking_hold", {
@@ -529,5 +546,104 @@ describe("POST /api/bookings/hold", () => {
             "create_booking_hold",
             expect.objectContaining({ p_workshop_id: "workshop-1" })
         );
+    });
+    describe("price options", () => {
+        const options = [
+            { id: "sugar", label: "With sugar", price: 1200 },
+            { id: "nosugar", label: "Without sugar", price: 1000 },
+        ];
+
+        function optionsFixture() {
+            const workshopTimingBuilder = createQueryBuilder({
+                data: { id: "workshop-1", date: "2099-05-10", time: "11:00" },
+                error: null,
+            });
+            const holdRecordBuilder = createQueryBuilder({
+                data: { id: "hold-1", guests: 3, expires_at: "2099-05-10T12:15:00.000Z" },
+                error: null,
+            });
+            const countsUpdate = vi.fn(() => createUpdateBuilder());
+            const serviceClient = {
+                from: vi
+                    .fn()
+                    .mockImplementationOnce(() => ({ select: vi.fn(() => workshopTimingBuilder) }))
+                    .mockImplementationOnce(() => ({ update: countsUpdate }))
+                    .mockImplementationOnce(() => ({ select: vi.fn(() => holdRecordBuilder) })),
+                rpc: vi.fn().mockResolvedValue({ data: "hold-1", error: null }),
+            };
+            vi.mocked(requireAuthenticatedUser).mockResolvedValue({
+                ok: true,
+                user: { id: "user-1" } as any,
+                accessToken: "token",
+            });
+            vi.mocked(assertRateLimit).mockResolvedValue({ ok: true } as any);
+            vi.mocked(requireSupabaseService).mockReturnValue({
+                ok: true,
+                client: withClosedList(serviceClient, undefined, {
+                    data: { price_options: options },
+                    error: null,
+                }) as any,
+            });
+            return { serviceClient, countsUpdate };
+        }
+
+        function request(body: Record<string, unknown>) {
+            return new NextRequest("http://localhost/api/bookings/hold", {
+                method: "POST",
+                body: JSON.stringify({ workshopId: "workshop-1", ...body }),
+            });
+        }
+
+        it("refuses a hold without a choice for every seat, before any seat is held", async () => {
+            for (const body of [
+                { guests: 3 },
+                { guests: 3, priceOptionCounts: { sugar: 2 } },
+                { guests: 3, priceOptionCounts: { sugar: 2, gone: 1 } },
+            ]) {
+                const { serviceClient } = optionsFixture();
+                const response = await POST(request(body));
+                const json = await response.json();
+                expect(response.status).toBe(409);
+                expect(String(json.details?.code ?? json.code)).toMatch(/^PRICE_OPTION_/);
+                expect(serviceClient.rpc).not.toHaveBeenCalled();
+            }
+        });
+
+        it("stores the choice on the hold and returns it", async () => {
+            const { serviceClient, countsUpdate } = optionsFixture();
+            const response = await POST(
+                request({ guests: 3, priceOptionCounts: { sugar: 2, nosugar: 1 } })
+            );
+            const json = await response.json();
+
+            expect(response.status).toBe(200);
+            expect(serviceClient.rpc).toHaveBeenCalledWith(
+                "create_booking_hold",
+                expect.objectContaining({ p_guests: 3 })
+            );
+            expect(countsUpdate).toHaveBeenCalledWith({
+                price_option_counts: { sugar: 2, nosugar: 1 },
+            });
+            expect(json.hold.price_option_counts).toEqual({ sugar: 2, nosugar: 1 });
+            expect(json.priceOptions).toEqual(options);
+        });
+
+        it("ignores a choice for a workshop without options", async () => {
+            const serviceClient = closedListFixture({ data: null, error: null });
+            const response = await POST(
+                new NextRequest("http://localhost/api/bookings/hold", {
+                    method: "POST",
+                    body: JSON.stringify({
+                        workshopId: "workshop-1",
+                        guests: 2,
+                        priceOptionCounts: { sugar: 2 },
+                    }),
+                })
+            );
+            const json = await response.json();
+            expect(response.status).toBe(200);
+            expect(json.hold.price_option_counts).toBeNull();
+            expect(serviceClient.rpc).toHaveBeenCalled();
+        });
     });
 });

@@ -21,6 +21,7 @@ export default function BookingConfirmation({
     attendeeName,
     location,
     bookingId,
+    optionSummary,
 }: {
     bookingCover: string;
     bookingWorkshopTitle: string;
@@ -35,6 +36,8 @@ export default function BookingConfirmation({
     attendeeName: string;
     location: string;
     bookingId: string;
+    /** The price options bought ("2 × With sugar, 1 × Without sugar"); absent without options. */
+    optionSummary?: string | null;
 }) {
     return (
         <div className="mx-auto max-w-3xl">
@@ -90,6 +93,7 @@ export default function BookingConfirmation({
                     guests={guests}
                     totalPaid={bookingTotal}
                     prefersReducedMotion={prefersReducedMotion}
+                    optionSummary={optionSummary}
                 />
 
                 <div className="mb-6 mt-8 flex flex-col justify-center gap-3 sm:flex-row">

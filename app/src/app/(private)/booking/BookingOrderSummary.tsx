@@ -130,20 +130,45 @@ export default function BookingOrderSummary({
 
             {lines && (
                 <dl className="space-y-2 border-t border-clay/40 pt-4 text-sm font-inter">
-                    <div className="flex justify-between gap-3">
-                        <dt className="text-dark-secondary">
-                            {formatCurrency(lines.listUnitPrice)} &times; {guestLabel}
-                        </dt>
-                        <dd
-                            className={
-                                savings > 0
-                                    ? "text-dark-muted line-through"
-                                    : "font-medium text-dark"
-                            }
-                        >
-                            {formatCurrency(lines.listSubtotal)}
-                        </dd>
-                    </div>
+                    {lines.optionLines.length > 0 ? (
+                        // Price options: one line per option chosen ("2 × With sugar").
+                        lines.optionLines.map((line) => (
+                            <div key={line.id} className="flex justify-between gap-3">
+                                <dt className="min-w-0 text-dark-secondary">
+                                    <span className="break-words">
+                                        {line.guests} &times; {line.label}
+                                    </span>
+                                    <span className="block text-[11px] text-dark-muted">
+                                        {formatCurrency(line.price)} each
+                                    </span>
+                                </dt>
+                                <dd
+                                    className={
+                                        savings > 0
+                                            ? "shrink-0 text-dark-muted line-through"
+                                            : "shrink-0 font-medium text-dark"
+                                    }
+                                >
+                                    {formatCurrency(line.amount)}
+                                </dd>
+                            </div>
+                        ))
+                    ) : (
+                        <div className="flex justify-between gap-3">
+                            <dt className="text-dark-secondary">
+                                {formatCurrency(lines.listUnitPrice)} &times; {guestLabel}
+                            </dt>
+                            <dd
+                                className={
+                                    savings > 0
+                                        ? "text-dark-muted line-through"
+                                        : "font-medium text-dark"
+                                }
+                            >
+                                {formatCurrency(lines.listSubtotal)}
+                            </dd>
+                        </div>
+                    )}
                     {lines.earlyBirdDiscount > 0 && (
                         <div className="flex justify-between gap-3 text-emerald-700">
                             <dt className="min-w-0">

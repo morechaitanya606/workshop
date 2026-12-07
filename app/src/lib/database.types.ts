@@ -14,6 +14,7 @@ export type Database = {
                     expires_at: string;
                     guests: number;
                     id: string;
+                    price_option_counts: Json | null;
                     status: string;
                     user_id: string;
                     workshop_id: string;
@@ -23,6 +24,7 @@ export type Database = {
                     expires_at: string;
                     guests: number;
                     id?: string;
+                    price_option_counts?: Json | null;
                     status?: string;
                     user_id: string;
                     workshop_id: string;
@@ -32,6 +34,7 @@ export type Database = {
                     expires_at?: string;
                     guests?: number;
                     id?: string;
+                    price_option_counts?: Json | null;
                     status?: string;
                     user_id?: string;
                     workshop_id?: string;
@@ -60,6 +63,7 @@ export type Database = {
                     payment_intent_id: string | null;
                     payment_provider: string | null;
                     phone: string | null;
+                    price_options: Json | null;
                     service_fee: number;
                     status: string;
                     subtotal: number;
@@ -80,6 +84,7 @@ export type Database = {
                     payment_intent_id?: string | null;
                     payment_provider?: string | null;
                     phone?: string | null;
+                    price_options?: Json | null;
                     service_fee: number;
                     status?: string;
                     subtotal: number;
@@ -100,6 +105,7 @@ export type Database = {
                     payment_intent_id?: string | null;
                     payment_provider?: string | null;
                     phone?: string | null;
+                    price_options?: Json | null;
                     service_fee?: number;
                     status?: string;
                     subtotal?: number;
@@ -1029,6 +1035,7 @@ export type Database = {
                     materials_provided: string[];
                     max_seats: number;
                     price: number;
+                    price_options: Json;
                     rating: number;
                     review_count: number;
                     seats_remaining: number;
@@ -1075,6 +1082,7 @@ export type Database = {
                     materials_provided?: string[];
                     max_seats: number;
                     price: number;
+                    price_options?: Json;
                     rating?: number;
                     review_count?: number;
                     seats_remaining: number;
@@ -1121,6 +1129,7 @@ export type Database = {
                     materials_provided?: string[];
                     max_seats?: number;
                     price?: number;
+                    price_options?: Json;
                     rating?: number;
                     review_count?: number;
                     seats_remaining?: number;
@@ -1220,6 +1229,7 @@ export type Database = {
                     materials_provided: string[];
                     max_seats: number;
                     price: number;
+                    price_options: Json;
                     social_links: Json;
                     template_key: string;
                     title: string;
@@ -1251,6 +1261,7 @@ export type Database = {
                     materials_provided?: string[];
                     max_seats: number;
                     price: number;
+                    price_options?: Json;
                     social_links?: Json;
                     template_key: string;
                     title: string;
@@ -1282,6 +1293,7 @@ export type Database = {
                     materials_provided?: string[];
                     max_seats?: number;
                     price?: number;
+                    price_options?: Json;
                     social_links?: Json;
                     template_key?: string;
                     title?: string;

@@ -2,15 +2,18 @@ import type { NextRequest } from "next/server";
 import { NextResponse } from "next/server";
 import { revalidatePath } from "next/cache";
 import { handleApiError, parseBody } from "@/lib/api-route";
-import type { TablesUpdate } from "@/lib/database.types";
+import type { Json, TablesUpdate } from "@/lib/database.types";
 import { requireSupabaseService } from "@/lib/api-helpers";
 import { jsonError, requireHostOrAdmin } from "@/lib/api-auth";
 import { assertRateLimit, getRateLimitKey } from "@/lib/rate-limit";
-import { mapWorkshopRowToWorkshop } from "@/lib/workshop-utils";
+import { mapWorkshopRowToWorkshop, priceOptionsForWrite } from "@/lib/workshop-utils";
+import { minPriceOptionPrice } from "@/lib/price-options";
 import { workshopUpdateSchema } from "@/lib/validators";
 import {
     getWorkshopApprovalStatus,
     isMissingColumnError,
+    isMissingPriceOptionsColumnError,
+    PRICE_OPTIONS_MIGRATION_MESSAGE,
     withoutNewColumns,
 } from "@/lib/workshop-approval-compat";
 import {
@@ -198,6 +201,14 @@ export async function PATCH(request: NextRequest, { params }: Params) {
         if (typeof input.earlyBirdDaysAfterListing === "number") {
             patch.early_bird_days_after_listing = input.earlyBirdDaysAfterListing;
         }
+        if (Array.isArray(input.priceOptions)) {
+            // [] clears the options. With options, the plain price becomes the lowest option
+            // price, so cards and listings show a price somebody can book.
+            const priceOptions = priceOptionsForWrite(input.priceOptions);
+            patch.price_options = priceOptions as unknown as Json;
+            const lowest = minPriceOptionPrice(priceOptions);
+            if (lowest !== null) patch.price = lowest;
+        }
 
         // `seats_remaining` is derived from bookings, so writing it as an absolute value
         // computed from a read taken one round trip earlier silently un-decrements any booking
@@ -248,6 +259,12 @@ export async function PATCH(request: NextRequest, { params }: Params) {
                 .eq("id", id)
                 .select("*")
                 .single());
+        }
+
+        if (error && isMissingPriceOptionsColumnError(error)) {
+            return jsonError(PRICE_OPTIONS_MIGRATION_MESSAGE, 409, {
+                code: "PRICE_OPTIONS_MIGRATION_PENDING",
+            });
         }
 
         if (error) {

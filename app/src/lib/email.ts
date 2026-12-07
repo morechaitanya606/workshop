@@ -1,5 +1,6 @@
 import { render } from "@react-email/components";
 import { BookingConfirmationEmail } from "@/emails/BookingConfirmation";
+import { readBookingPriceOptions } from "@/lib/price-options";
 import { WorkshopReminderEmail } from "@/emails/WorkshopReminder";
 import { FeedbackRequestEmail } from "@/emails/FeedbackRequest";
 import { createSupabaseServiceClient } from "./supabase-server";
@@ -185,6 +186,9 @@ export async function sendBookingConfirmation(bookingId: string) {
             time: workshop.time,
             location: workshop.location,
             guests: booking.guests,
+            priceOptions: readBookingPriceOptions(
+                (booking as { price_options?: unknown }).price_options
+            ),
         }) as React.ReactElement,
     });
 }

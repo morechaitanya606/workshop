@@ -17,6 +17,20 @@ import type { Workshop } from "@/lib/data";
 import type { PublicOffer } from "@/lib/offers";
 import { computeQuote, parseServiceFee } from "@/lib/pricing";
 import {
+    cleanPriceOptionCounts,
+    decodePriceOptionCounts,
+    defaultPriceOptionCounts,
+    describePriceOptionLines,
+    encodePriceOptionCounts,
+    hasPriceOptions as workshopHasPriceOptions,
+    priceOptionCountsProblem,
+    priceOptionLines,
+    readBookingPriceOptions,
+    sumPriceOptionCounts,
+    type PriceOption,
+    type PriceOptionCounts,
+} from "@/lib/price-options";
+import {
     BOOKINGS_CLOSED_CODE,
     closedWorkshopIdsFromSettings,
     isBookingClosed,
@@ -75,7 +89,19 @@ type HoldOverride = {
     id: string;
     guests: number;
     expiresAtMs: number | null;
+    /**
+     * Guests per price option the hold was made with (workshops with price options). Null when
+     * unknown or no longer valid: the guest is then asked to choose again before paying.
+     */
+    optionCounts: PriceOptionCounts | null;
 };
+
+const NO_PRICE_OPTIONS: PriceOption[] = [];
+
+/** A 409 from the hold or checkout route about the price option choice (PRICE_OPTION_*). */
+function isPriceOptionRefusal(code: string | null): boolean {
+    return Boolean(code && code.startsWith("PRICE_OPTION"));
+}
 
 function parseTimestamp(value: string | null) {
     if (!value) return null;
@@ -145,6 +171,12 @@ export function useBookingWorkflow() {
     const prefilledCouponCode = searchParams.get("coupon")?.trim().toUpperCase() || "";
     const guestsParam = Number.parseInt(searchParams.get("guests") || "1", 10);
     const urlGuests = Number.isFinite(guestsParam) ? Math.max(1, guestsParam) : 1;
+    // Guests per price option ("id:2,id2:1"), set by the workshop page with the hold.
+    const optionsParam = searchParams.get("options") || "";
+    const urlOptionCounts = useMemo(
+        () => decodePriceOptionCounts(optionsParam) ?? {},
+        [optionsParam]
+    );
 
     // Changing the seat count here means asking the hold route for a new hold (it releases the
     // caller's previous one in the same transaction). The result lives in this override so
@@ -152,6 +184,8 @@ export function useBookingWorkflow() {
     const [holdOverride, setHoldOverride] = useState<HoldOverride | null>(null);
     const holdId = holdOverride?.id ?? urlHoldId;
     const guests = holdOverride?.guests ?? urlGuests;
+    /** The price option choice the current hold was made with, as far as this page knows. */
+    const holdOptionCounts = holdOverride ? holdOverride.optionCounts : urlOptionCounts;
     const holdExpiresAtMs = holdOverride
         ? holdOverride.expiresAtMs
         : parseTimestamp(holdExpiresAtParam);
@@ -163,6 +197,7 @@ export function useBookingWorkflow() {
     );
     const [workshopAttempt, setWorkshopAttempt] = useState(0);
     const [draftGuests, setDraftGuestsState] = useState<number | null>(null);
+    const [draftOptionCounts, setDraftOptionCountsState] = useState<PriceOptionCounts | null>(null);
     const [isUpdatingSeats, setIsUpdatingSeats] = useState(false);
     const [seatError, setSeatError] = useState<string | null>(null);
     // What the hold route last said is really bookable (it already excludes other people's
@@ -181,6 +216,7 @@ export function useBookingWorkflow() {
     const [confirmedBooking, setConfirmedBooking] = useState<ConfirmedBooking | null>(null);
     const [confirmedGuests, setConfirmedGuests] = useState<number | null>(null);
     const [confirmedAttendeeName, setConfirmedAttendeeName] = useState<string | null>(null);
+    const [confirmedOptionSummary, setConfirmedOptionSummary] = useState<string | null>(null);
     const [pendingConfirmation, setPendingConfirmation] =
         useState<PendingConfirmationPayload | null>(null);
     const [confirmStatus, setConfirmStatus] = useState<ConfirmStatus>("idle");
@@ -216,8 +252,10 @@ export function useBookingWorkflow() {
     const reviewedOrderRef = useRef<ReviewedOrder | null>(null);
     const pendingConfirmationRef = useRef<PendingConfirmationPayload | null>(null);
     const pendingGuestsRef = useRef<number | null>(null);
+    const pendingOptionSummaryRef = useRef<string | null>(null);
     const confirmStatusRef = useRef<ConfirmStatus>("idle");
-    const lastCheckedGuestsRef = useRef(guests);
+    // "<guests>|<option counts>" the applied code was last checked for.
+    const lastCheckedGuestsRef = useRef(`${guests}|`);
     // The access token the server last answered 401 for: it is not tried again, a new one is.
     const rejectedTokenRef = useRef<string | null>(null);
     const stalledRoundsRef = useRef(0);
@@ -279,8 +317,12 @@ export function useBookingWorkflow() {
             const couponQuery = prefilledCouponCode
                 ? `&coupon=${encodeURIComponent(prefilledCouponCode)}`
                 : "";
+            const encodedOptions = encodePriceOptionCounts(holdOptionCounts);
+            const optionsQuery = encodedOptions
+                ? `&options=${encodeURIComponent(encodedOptions)}`
+                : "";
             const redirectPath = encodeURIComponent(
-                `/booking?workshop=${workshopId}&guests=${guests}${holdId ? `&hold=${holdId}` : ""}${holdExpiresQuery}${couponQuery}`
+                `/booking?workshop=${workshopId}&guests=${guests}${holdId ? `&hold=${holdId}` : ""}${optionsQuery}${holdExpiresQuery}${couponQuery}`
             );
             router.push(`/auth/login?redirect=${redirectPath}`);
         }
@@ -288,6 +330,7 @@ export function useBookingWorkflow() {
         guests,
         holdExpiresAtParam,
         holdId,
+        holdOptionCounts,
         loading,
         prefilledCouponCode,
         router,
@@ -325,6 +368,7 @@ export function useBookingWorkflow() {
             setConfirmedBooking(confirmed.booking);
             setConfirmedGuests(confirmed.guests);
             setConfirmedAttendeeName(confirmed.attendeeName || null);
+            setConfirmedOptionSummary(confirmed.optionSummary || null);
             setStep(3);
         } else if (!pendingConfirmationRef.current) {
             const entry = findPaymentRecovery(storage, workshopId, now, userId);
@@ -392,25 +436,58 @@ export function useBookingWorkflow() {
         return () => controller.abort();
     }, [bookingsClosed, workshopId]);
 
+    // Price options (e.g. "With sugar" / "Without sugar"): each seat has one. The hold carries
+    // the choice; checkout prices from it. A hold without a valid choice (an old link, or the
+    // options changed) must be made again with one before paying.
+    const priceOptions = workshop?.priceOptions ?? NO_PRICE_OPTIONS;
+    const hasOptions = workshopHasPriceOptions(priceOptions);
+    const heldCountsValid =
+        !hasOptions || priceOptionCountsProblem(priceOptions, holdOptionCounts, guests) === null;
+    const heldOptionCounts = useMemo<PriceOptionCounts | null>(
+        () =>
+            hasOptions && heldCountsValid
+                ? cleanPriceOptionCounts(priceOptions, holdOptionCounts)
+                : null,
+        [hasOptions, heldCountsValid, holdOptionCounts, priceOptions]
+    );
+    const heldCountsKey = encodePriceOptionCounts(heldOptionCounts);
+    /** The choice on screen: the draft, else the hold's, else every seat on the first option. */
+    const selectedOptionCounts = useMemo<PriceOptionCounts | null>(() => {
+        if (!hasOptions) return null;
+        if (draftOptionCounts) {
+            const cleaned = cleanPriceOptionCounts(priceOptions, draftOptionCounts);
+            if (sumPriceOptionCounts(cleaned) > 0) return cleaned;
+        }
+        return heldOptionCounts ?? defaultPriceOptionCounts(priceOptions, Math.max(1, guests));
+    }, [draftOptionCounts, guests, hasOptions, heldOptionCounts, priceOptions]);
+    const selectedCountsKey = encodePriceOptionCounts(selectedOptionCounts);
+    // Priced with the hold's choice; while there is none yet, with the one on screen.
+    const pricedOptionCounts = hasOptions ? (heldOptionCounts ?? selectedOptionCounts) : null;
+    const pricedGuests =
+        hasOptions && !heldOptionCounts
+            ? Math.max(1, sumPriceOptionCounts(selectedOptionCounts))
+            : guests;
+
     const price = useMemo(
         () =>
             workshop
                 ? buildBookingPrice({
                       workshop,
-                      guests,
+                      guests: pricedGuests,
+                      optionCounts: pricedOptionCounts,
                       offers,
                       applied: appliedCoupon,
                       serviceFee,
                       now: nowMs,
                   })
                 : null,
-        [appliedCoupon, guests, nowMs, offers, serviceFee, workshop]
+        [appliedCoupon, pricedGuests, nowMs, offers, pricedOptionCounts, serviceFee, workshop]
     );
 
     // Everything an order is priced from. A server quote or a reviewed order only stands while
     // these are unchanged.
     const sentCouponCode = price?.sendTypedCode && appliedCoupon ? appliedCoupon.code : "";
-    const orderKey = `${holdId}|${guests}|${sentCouponCode}`;
+    const orderKey = `${holdId}|${guests}|${heldCountsKey}|${sentCouponCode}`;
     const activeServerLines =
         serverLines && serverLines.key === orderKey ? serverLines.lines : null;
     const activePriceChange =
@@ -429,6 +506,7 @@ export function useBookingWorkflow() {
             const subtotal = computeQuote({
                 workshop,
                 guests,
+                optionCounts: heldOptionCounts,
                 serviceFee: 0,
                 now: Date.now(),
             }).subtotalAfterEarlyBird;
@@ -437,6 +515,7 @@ export function useBookingWorkflow() {
                 workshopId: workshop.id,
                 subtotal,
                 guests,
+                priceOptionCounts: heldOptionCounts,
                 accessToken: sessionRef.current?.access_token,
             });
             if (!mountedRef.current) return;
@@ -452,7 +531,7 @@ export function useBookingWorkflow() {
             }
             setIsApplyingCoupon(false);
         },
-        [couponCode, guests, workshop]
+        [couponCode, guests, heldOptionCounts, workshop]
     );
 
     const removeCoupon = () => {
@@ -478,10 +557,12 @@ export function useBookingWorkflow() {
     // A code was checked for the old seat count (seat minimums, minimum order): check it again
     // for the new one. Only a definite "no" removes it; an unanswered check keeps it (checkout
     // re-validates anyway and answers COUPON_NO_LONGER_VALID).
+    // The option mix changes the subtotal (minimum order), so it is part of what was checked.
+    const couponCheckKey = `${guests}|${heldCountsKey}`;
     useEffect(() => {
-        if (lastCheckedGuestsRef.current === guests) return;
+        if (lastCheckedGuestsRef.current === couponCheckKey) return;
         if (!appliedCoupon) {
-            lastCheckedGuestsRef.current = guests;
+            lastCheckedGuestsRef.current = couponCheckKey;
             return;
         }
         if (!workshop) return;
@@ -491,6 +572,7 @@ export function useBookingWorkflow() {
         const subtotal = computeQuote({
             workshop,
             guests,
+            optionCounts: heldOptionCounts,
             serviceFee: 0,
             now: Date.now(),
         }).subtotalAfterEarlyBird;
@@ -500,11 +582,12 @@ export function useBookingWorkflow() {
             workshopId: workshop.id,
             subtotal,
             guests,
+            priceOptionCounts: heldOptionCounts,
             accessToken: sessionRef.current?.access_token,
         }).then((result) => {
             if (cancelled || !mountedRef.current) return;
             // Marked as checked only once answered: a check cut short by a re-render runs again.
-            lastCheckedGuestsRef.current = guests;
+            lastCheckedGuestsRef.current = couponCheckKey;
             setIsApplyingCoupon(false);
             if (result.ok) {
                 setAppliedCoupon(result.coupon);
@@ -523,7 +606,7 @@ export function useBookingWorkflow() {
             cancelled = true;
             setIsApplyingCoupon(false);
         };
-    }, [appliedCoupon, guests, workshop]);
+    }, [appliedCoupon, couponCheckKey, guests, heldOptionCounts, workshop]);
 
     const holdRemainingMs = holdExpiresAtMs ? holdExpiresAtMs - nowMs : null;
     const holdExpired = typeof holdRemainingMs === "number" && holdRemainingMs <= 0;
@@ -539,8 +622,14 @@ export function useBookingWorkflow() {
     // row (holds are tracked separately), so "yours" chairs are drawn out of it.
     const seatsRemaining = liveSeatsRemaining ?? workshop?.seatsRemaining ?? 0;
     const maxSelectableGuests = getMaxSelectableGuests(seatsRemaining, guests);
-    const selectedGuests = draftGuests ?? guests;
-    const seatChangePending = selectedGuests !== guests;
+    const selectedGuests = hasOptions
+        ? sumPriceOptionCounts(selectedOptionCounts)
+        : (draftGuests ?? guests);
+    // With options: a different mix, or a hold that has no valid choice yet.
+    const optionChoiceRequired = hasOptions && !heldOptionCounts;
+    const seatChangePending = hasOptions
+        ? optionChoiceRequired || selectedCountsKey !== heldCountsKey
+        : selectedGuests !== guests;
 
     const setDraftGuests = useCallback(
         (next: number) => {
@@ -554,7 +643,64 @@ export function useBookingWorkflow() {
     const resetDraftGuests = useCallback(() => {
         setSeatError(null);
         setDraftGuestsState(null);
+        setDraftOptionCountsState(null);
     }, []);
+
+    /**
+     * Sets one option's seat count (workshops with price options). Same caps as the seat picker:
+     * at least one seat in total, never more than maxSelectableGuests.
+     */
+    const setDraftOptionCount = useCallback(
+        (optionId: string, next: number) => {
+            if (!hasOptions || !selectedOptionCounts) return;
+            if (!priceOptions.some((option) => option.id === optionId)) return;
+            const others =
+                sumPriceOptionCounts(selectedOptionCounts) - (selectedOptionCounts[optionId] ?? 0);
+            const value = Math.max(
+                0,
+                Math.min(Math.trunc(Number(next) || 0), maxSelectableGuests - others)
+            );
+            const nextCounts = cleanPriceOptionCounts(priceOptions, {
+                ...selectedOptionCounts,
+                [optionId]: value,
+            });
+            if (sumPriceOptionCounts(nextCounts) < 1) return;
+            setSeatError(null);
+            setDraftOptionCountsState(
+                heldOptionCounts && encodePriceOptionCounts(nextCounts) === heldCountsKey
+                    ? null
+                    : nextCounts
+            );
+        },
+        [
+            hasOptions,
+            heldCountsKey,
+            heldOptionCounts,
+            maxSelectableGuests,
+            priceOptions,
+            selectedOptionCounts,
+        ]
+    );
+
+    /**
+     * Fetches the workshop again, quietly, after the server said the price options changed, so
+     * the guest chooses from the current ones.
+     */
+    const refreshPriceOptions = useCallback(async () => {
+        if (!workshopId) return;
+        try {
+            const result = await withTimeout(getWorkshopById(workshopId), WORKSHOP_LOAD_TIMEOUT_MS);
+            const fresh = result?.workshop;
+            if (!mountedRef.current || !fresh) return;
+            setWorkshop((current) =>
+                current
+                    ? { ...current, price: fresh.price, priceOptions: fresh.priceOptions ?? [] }
+                    : fresh
+            );
+        } catch {
+            // Keep the options on screen; the hold route checks the choice again anyway.
+        }
+    }, [workshopId]);
 
     const awaitingConfirmation = Boolean(pendingConfirmation);
 
@@ -614,8 +760,14 @@ export function useBookingWorkflow() {
      */
     const dropHold = (forGuests: number) => {
         reviewedOrderRef.current = null;
-        setHoldOverride({ id: "", guests: forGuests, expiresAtMs: null });
+        // The choice is kept for the next hold when it still covers these seats.
+        const keptCounts =
+            heldOptionCounts && sumPriceOptionCounts(heldOptionCounts) === forGuests
+                ? heldOptionCounts
+                : null;
+        setHoldOverride({ id: "", guests: forGuests, expiresAtMs: null, optionCounts: keptCounts });
         const params = new URLSearchParams({ workshop: workshopId, guests: String(forGuests) });
+        if (keptCounts) params.set("options", encodePriceOptionCounts(keptCounts));
         router.replace(`/booking?${params.toString()}`, { scroll: false });
     };
 
@@ -634,7 +786,14 @@ export function useBookingWorkflow() {
             return false;
         }
 
-        const requested = clampGuests(nextGuests, maxSelectableGuests);
+        // With price options the seats are the sum of the chosen mix, sent with the hold.
+        const countsToSend =
+            hasOptions && selectedOptionCounts && sumPriceOptionCounts(selectedOptionCounts) > 0
+                ? selectedOptionCounts
+                : null;
+        const requested = countsToSend
+            ? sumPriceOptionCounts(countsToSend)
+            : clampGuests(nextGuests, maxSelectableGuests);
         setIsUpdatingSeats(true);
         setSeatError(null);
 
@@ -643,6 +802,7 @@ export function useBookingWorkflow() {
                 createBookingHold(session.access_token, {
                     workshopId: workshop.id,
                     guests: requested,
+                    ...(countsToSend ? { priceOptionCounts: countsToSend } : {}),
                 }),
                 HOLD_REQUEST_TIMEOUT_MS
             );
@@ -657,13 +817,25 @@ export function useBookingWorkflow() {
                 return false;
             }
 
+            // The server's current options win (they may have changed since the page loaded).
+            const serverOptions = result?.priceOptions;
+            if (
+                Array.isArray(serverOptions) &&
+                JSON.stringify(serverOptions) !== JSON.stringify(priceOptions)
+            ) {
+                setWorkshop((current) =>
+                    current ? { ...current, priceOptions: serverOptions } : current
+                );
+            }
             const nextHold: HoldOverride = {
                 id: hold.id,
                 guests: Number(hold.guests) > 0 ? Number(hold.guests) : requested,
                 expiresAtMs: parseTimestamp(hold.expires_at || null),
+                optionCounts: hold.price_option_counts ?? countsToSend ?? null,
             };
             setHoldOverride(nextHold);
             setDraftGuestsState(null);
+            setDraftOptionCountsState(null);
             setError(null);
             setNotice(null);
             setRefundNotice(null);
@@ -679,6 +851,8 @@ export function useBookingWorkflow() {
                 guests: String(nextHold.guests),
                 hold: nextHold.id,
             });
+            const encodedOptions = encodePriceOptionCounts(nextHold.optionCounts);
+            if (encodedOptions) params.set("options", encodedOptions);
             if (prefilledCouponCode) params.set("coupon", prefilledCouponCode);
             if (hold.expires_at) params.set("holdExpiresAt", hold.expires_at);
             router.replace(`/booking?${params.toString()}`, { scroll: false });
@@ -688,6 +862,11 @@ export function useBookingWorkflow() {
             if (apiErrorCode(holdError) === BOOKINGS_CLOSED_CODE) {
                 showBookingsClosed();
                 return false;
+            }
+            if (isPriceOptionRefusal(apiErrorCode(holdError))) {
+                // The options changed since this page loaded: show the current ones.
+                setDraftOptionCountsState(null);
+                void refreshPriceOptions();
             }
             const available = extractAvailableSeats(holdError);
             if (available !== null) {
@@ -718,6 +897,18 @@ export function useBookingWorkflow() {
         const booking = result.booking ?? null;
         const bookedGuests = pendingGuestsRef.current ?? guests;
         const attendeeName = `${payload.firstName} ${payload.lastName}`.trim();
+        // What was bought: the booking's own snapshot when the server sends it, else the lines
+        // that were on screen when the guest paid.
+        // (The api-client type does not list price_options yet; the route may send it.)
+        const rawBooking: unknown = booking;
+        const bookedOptionLines = readBookingPriceOptions(
+            rawBooking && typeof rawBooking === "object"
+                ? (rawBooking as Record<string, unknown>).price_options
+                : undefined
+        );
+        const optionSummary = bookedOptionLines.length
+            ? describePriceOptionLines(bookedOptionLines)
+            : (pendingOptionSummaryRef.current ?? "");
         clearPaymentRecovery(storage, payload.holdId, payload.razorpayOrderId);
         if (booking) {
             saveConfirmedBooking(
@@ -727,6 +918,7 @@ export function useBookingWorkflow() {
                     holdId: payload.holdId,
                     guests: bookedGuests,
                     attendeeName,
+                    ...(optionSummary ? { optionSummary } : {}),
                     ...(userId ? { userId } : {}),
                     booking,
                 },
@@ -736,11 +928,13 @@ export function useBookingWorkflow() {
         if (!mountedRef.current) return;
 
         pendingGuestsRef.current = null;
+        pendingOptionSummaryRef.current = null;
         pendingConfirmationRef.current = null;
         setPendingConfirmation(null);
         setRecoveryUnsaved(false);
         setConfirmStatus("idle");
         setConfirmedBooking(booking);
+        setConfirmedOptionSummary(optionSummary || null);
         setConfirmedGuests(bookedGuests);
         setConfirmedAttendeeName(attendeeName || null);
         setError(null);
@@ -990,6 +1184,8 @@ export function useBookingWorkflow() {
                 });
                 setRecoveryUnsaved(!stored);
                 pendingGuestsRef.current = guests;
+                pendingOptionSummaryRef.current =
+                    describePriceOptionLines(lines?.optionLines ?? []) || null;
                 void runConfirmation(confirmationPayload);
             },
             modal: {
@@ -1136,6 +1332,7 @@ export function useBookingWorkflow() {
             const fallbackLines: BookingPriceLines = shownLines ?? {
                 listUnitPrice: workshop.price,
                 guests,
+                optionLines: [],
                 listSubtotal: reconciliation.total,
                 earlyBirdDiscount: 0,
                 earlyBirdEndsAt: null,
@@ -1187,6 +1384,25 @@ export function useBookingWorkflow() {
                 setError(message);
                 toast.error("Seat hold expired", message);
                 dropHold(guests);
+                return;
+            }
+            if (isPriceOptionRefusal(code)) {
+                // The options changed since the seats were held: the guest chooses again and
+                // the seats are held again with that choice. Nothing has been charged.
+                const message = `${apiErrorText(
+                    checkoutError,
+                    "The options for this workshop have changed. Please choose them again."
+                )} You have not been charged.`;
+                setError(message);
+                toast.info("Choose your options again", message);
+                setHoldOverride({
+                    id: holdId,
+                    guests,
+                    expiresAtMs: holdExpiresAtMs,
+                    optionCounts: null,
+                });
+                setDraftOptionCountsState(null);
+                void refreshPriceOptions();
                 return;
             }
             if (code === "COUPON_NO_LONGER_VALID") {
@@ -1290,6 +1506,22 @@ export function useBookingWorkflow() {
         seatChangePending,
         setDraftGuests,
         resetDraftGuests,
+        /** The workshop's price options ([] for a plain price). */
+        priceOptions,
+        hasPriceOptions: hasOptions,
+        /** Guests per option on screen (draft or held); null without options. */
+        selectedOptionCounts,
+        setDraftOptionCount,
+        /** The hold has no valid option choice yet: the guest must confirm one before paying. */
+        optionChoiceRequired,
+        /** "2 × With sugar, 1 × Without sugar" for the choice on screen ("" without options). */
+        selectedOptionSummary: describePriceOptionLines(
+            priceOptionLines(priceOptions, selectedOptionCounts)
+        ),
+        /** The same for the hold's choice ("" when it has none). */
+        heldOptionSummary: describePriceOptionLines(
+            priceOptionLines(priceOptions, heldOptionCounts)
+        ),
         isUpdatingSeats,
         seatError,
         reholdSeats,
@@ -1313,5 +1545,7 @@ export function useBookingWorkflow() {
         confirmedBooking,
         confirmedGuests: confirmedGuests ?? guests,
         confirmedAttendeeName,
+        /** The price options bought, for the confirmation screen (null when none). */
+        confirmedOptionSummary,
     };
 }

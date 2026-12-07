@@ -35,6 +35,7 @@ import {
     type HostLedgerResponse,
 } from "@/lib/api-client";
 import type { Workshop } from "@/lib/data";
+import { describePriceOptionLines, type PriceOptionLine } from "@/lib/price-options";
 
 const BOOKINGS_PAGE_SIZE = 50;
 
@@ -45,6 +46,8 @@ type BookingItem = {
     created_at: string;
     first_name?: string;
     last_name?: string;
+    /** Price options bought ("2 x With sugar"); only on bookings that have some. */
+    price_options?: PriceOptionLine[];
     workshop?: {
         id: string;
         title: string;
@@ -603,6 +606,13 @@ export default function ProfilePage() {
                                                             b.workshop?.cover_image || null
                                                         }
                                                         guests={b.guests}
+                                                        optionSummary={
+                                                            b.price_options?.length
+                                                                ? describePriceOptionLines(
+                                                                      b.price_options
+                                                                  )
+                                                                : null
+                                                        }
                                                         totalPaid={b.total}
                                                         prefersReducedMotion={prefersReducedMotion}
                                                     />
@@ -666,6 +676,13 @@ export default function ProfilePage() {
                                                                     <div className="font-medium">
                                                                         {b.guests}
                                                                     </div>
+                                                                    {b.price_options?.length ? (
+                                                                        <div className="mt-0.5 text-xs text-dark/60">
+                                                                            {describePriceOptionLines(
+                                                                                b.price_options
+                                                                            )}
+                                                                        </div>
+                                                                    ) : null}
                                                                 </div>
                                                                 <div className="flex-1 min-w-[100px]">
                                                                     <span className="block text-xs uppercase text-dark/50 font-semibold tracking-wider mb-1">

@@ -1,3 +1,5 @@
+import type { PriceOption } from "@/lib/price-options";
+
 export interface Workshop {
     id: string;
     title: string;
@@ -45,6 +47,11 @@ export interface Workshop {
     earlyBirdDiscountType?: string;
     earlyBirdDiscountValue?: number;
     earlyBirdDaysAfterListing?: number;
+    /**
+     * Price options (e.g. "With sugar" / "Without sugar"); each guest picks one. Empty or
+     * absent = the plain `price`. With options, `price` is the lowest option price.
+     */
+    priceOptions?: PriceOption[];
     createdAt?: string;
     approvalStatus?: "pending" | "approved" | "rejected";
     /** The template this session was made from: sessions of one template are one workshop. */
