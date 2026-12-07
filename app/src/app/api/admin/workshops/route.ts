@@ -12,7 +12,12 @@ import {
     sortWorkshopsBySession,
 } from "@/lib/workshop-utils";
 import { syncWorkshopLibrary } from "@/lib/workshop-library";
-import { isMissingColumnError, withoutNewColumns } from "@/lib/workshop-approval-compat";
+import {
+    isMissingColumnError,
+    isMissingPriceOptionsColumnError,
+    PRICE_OPTIONS_MIGRATION_MESSAGE,
+    withoutNewColumns,
+} from "@/lib/workshop-approval-compat";
 import { mirrorImageFields } from "@/lib/image-mirror";
 import { readClosedWorkshopIds } from "@/lib/workshop-availability-server";
 
@@ -98,6 +103,12 @@ export async function POST(request: NextRequest) {
                 .from("workshops")
                 .insert(payloads.map((payload) => withoutNewColumns(payload)))
                 .select("*"));
+        }
+
+        if (error && isMissingPriceOptionsColumnError(error)) {
+            return jsonError(PRICE_OPTIONS_MIGRATION_MESSAGE, 409, {
+                code: "PRICE_OPTIONS_MIGRATION_PENDING",
+            });
         }
 
         if (error) {

@@ -1197,4 +1197,249 @@ describe("useBookingWorkflow", () => {
             expect(routerMocks.replace).not.toHaveBeenCalled();
         });
     });
+
+    describe("price options", () => {
+        const breadWorkshop: Workshop = {
+            ...bookingTestWorkshop,
+            price: 1000,
+            priceOptions: [
+                { id: "sugar", label: "With sugar", price: 1200 },
+                { id: "plain", label: "Without sugar", price: 1000 },
+            ],
+        };
+        const optionsLink = "?workshop=w1&hold=h1&guests=3&options=sugar:2,plain:1";
+        const optionsChanged = () =>
+            new ApiClientError(
+                "The options for this workshop have changed. Please choose them again.",
+                409,
+                { code: "PRICE_OPTION_UNKNOWN" }
+            );
+
+        beforeEach(() => {
+            vi.mocked(apiClient.getWorkshopById).mockResolvedValue({
+                workshop: breadWorkshop,
+                source: "supabase",
+            });
+        });
+
+        it("reads the link's option counts and prices one line per option", async () => {
+            mockSearchParams = optionsLink;
+            const { result } = renderHook(() => useBookingWorkflow());
+            await waitForReady(result);
+
+            expect(result.current.hasPriceOptions).toBe(true);
+            expect(result.current.optionChoiceRequired).toBe(false);
+            expect(result.current.seatChangePending).toBe(false);
+            expect(result.current.selectedOptionCounts).toEqual({ sugar: 2, plain: 1 });
+            expect(result.current.priceLines?.optionLines.map((line) => line.amount)).toEqual([
+                2400, 1000,
+            ]);
+            expect(result.current.total).toBe(3400 + 99);
+            expect(result.current.heldOptionSummary).toBe("2 × With sugar, 1 × Without sugar");
+        });
+
+        it("changes the per-option counts within the seat caps and re-holds with them", async () => {
+            mockSearchParams = optionsLink;
+            const expiresAt = new Date(Date.now() + 8 * 60 * 1000).toISOString();
+            vi.mocked(apiClient.createBookingHold).mockResolvedValue({
+                hold: {
+                    id: "h2",
+                    guests: 4,
+                    expires_at: expiresAt,
+                    price_option_counts: { sugar: 2, plain: 2 },
+                },
+                holdDurationMinutes: 8,
+            });
+            const { result } = renderHook(() => useBookingWorkflow());
+            await waitForReady(result);
+            fillForm(result);
+
+            act(() => result.current.setDraftOptionCount("sugar", 99));
+            expect(result.current.selectedGuests).toBe(result.current.maxSelectableGuests);
+            // Never below one seat in total.
+            act(() => result.current.setDraftOptionCount("sugar", 0));
+            act(() => result.current.setDraftOptionCount("plain", 0));
+            expect(result.current.selectedGuests).toBe(1);
+
+            act(() => result.current.resetDraftGuests());
+            act(() => result.current.setDraftOptionCount("plain", 2));
+            expect(result.current.selectedGuests).toBe(4);
+            expect(result.current.seatChangePending).toBe(true);
+            expect(result.current.isCheckoutDisabled).toBe(true);
+            expect(result.current.selectedOptionSummary).toBe("2 × With sugar, 2 × Without sugar");
+
+            await act(async () => {
+                await result.current.reholdSeats();
+            });
+
+            expect(apiClient.createBookingHold).toHaveBeenCalledWith("mock-token", {
+                workshopId: "w1",
+                guests: 4,
+                priceOptionCounts: { sugar: 2, plain: 2 },
+            });
+            expect(result.current.holdId).toBe("h2");
+            expect(result.current.guests).toBe(4);
+            expect(result.current.seatChangePending).toBe(false);
+            expect(result.current.total).toBe(2400 + 2000 + 99);
+            expect(routerMocks.replace).toHaveBeenCalledWith(
+                expect.stringContaining("options=sugar%3A2%2Cplain%3A2"),
+                expect.anything()
+            );
+        });
+
+        it("asks an old link without options to choose before paying", async () => {
+            const expiresAt = new Date(Date.now() + 8 * 60 * 1000).toISOString();
+            vi.mocked(apiClient.createBookingHold).mockResolvedValue({
+                hold: {
+                    id: "h2",
+                    guests: 2,
+                    expires_at: expiresAt,
+                    price_option_counts: { sugar: 2 },
+                },
+                holdDurationMinutes: 8,
+            });
+            const { result } = renderHook(() => useBookingWorkflow());
+            await waitForReady(result);
+            fillForm(result);
+
+            expect(result.current.optionChoiceRequired).toBe(true);
+            expect(result.current.seatChangePending).toBe(true);
+            expect(result.current.isCheckoutDisabled).toBe(true);
+            // Every seat on the first option to start with, priced as such.
+            expect(result.current.selectedOptionCounts).toEqual({ sugar: 2 });
+            expect(result.current.total).toBe(2400 + 99);
+
+            await act(async () => {
+                await result.current.reholdSeats();
+            });
+
+            expect(apiClient.createBookingHold).toHaveBeenCalledWith("mock-token", {
+                workshopId: "w1",
+                guests: 2,
+                priceOptionCounts: { sugar: 2 },
+            });
+            expect(result.current.optionChoiceRequired).toBe(false);
+            expect(result.current.seatChangePending).toBe(false);
+            expect(result.current.isCheckoutDisabled).toBe(false);
+        });
+
+        it("sends the option counts with a coupon check", async () => {
+            mockSearchParams = optionsLink;
+            const bodies: Record<string, unknown>[] = [];
+            mockFetch({
+                validate: (body) => {
+                    bodies.push(body);
+                    return {
+                        status: 200,
+                        json: { valid: true, discount: 500, type: "fixed", id: "c1" },
+                    };
+                },
+            });
+            const { result } = renderHook(() => useBookingWorkflow());
+            await waitForReady(result);
+
+            act(() => result.current.setCouponCode("test500"));
+            await act(async () => {
+                await result.current.handleApplyCoupon();
+            });
+
+            expect(bodies[0]).toMatchObject({
+                guests: 3,
+                subtotal: 3400,
+                priceOptionCounts: { sugar: 2, plain: 1 },
+            });
+            expect(result.current.priceLines?.offerLine?.amount).toBe(500);
+        });
+
+        it("lets the guest choose again when checkout says the options changed", async () => {
+            mockSearchParams = optionsLink;
+            vi.mocked(apiClient.createCheckoutOrder).mockRejectedValue(optionsChanged());
+            const { result } = renderHook(() => useBookingWorkflow());
+            await waitForReady(result);
+            fillForm(result);
+
+            await act(async () => {
+                await result.current.handleCheckout();
+            });
+
+            expect(window.Razorpay).not.toHaveBeenCalled();
+            expect(result.current.step).toBe(1);
+            expect(result.current.error).toContain("You have not been charged.");
+            expect(toastMocks.info).toHaveBeenCalledWith(
+                "Choose your options again",
+                expect.any(String)
+            );
+            expect(result.current.holdId).toBe("h1");
+            expect(result.current.optionChoiceRequired).toBe(true);
+            expect(result.current.isCheckoutDisabled).toBe(true);
+            // The current options are fetched again.
+            await waitFor(() => expect(apiClient.getWorkshopById).toHaveBeenCalledTimes(2));
+        });
+
+        it("keeps the hold and refreshes the options when a re-hold is refused for them", async () => {
+            mockSearchParams = optionsLink;
+            vi.mocked(apiClient.createBookingHold).mockRejectedValue(optionsChanged());
+            const { result } = renderHook(() => useBookingWorkflow());
+            await waitForReady(result);
+
+            act(() => result.current.setDraftOptionCount("plain", 2));
+            await act(async () => {
+                await result.current.reholdSeats();
+            });
+
+            expect(result.current.holdId).toBe("h1");
+            expect(result.current.seatError).toBe(
+                "The options for this workshop have changed. Please choose them again."
+            );
+            expect(result.current.selectedOptionCounts).toEqual({ sugar: 2, plain: 1 });
+            await waitFor(() => expect(apiClient.getWorkshopById).toHaveBeenCalledTimes(2));
+        });
+
+        it("shows the options bought on the confirmation", async () => {
+            mockSearchParams = optionsLink;
+            vi.mocked(apiClient.createCheckoutOrder).mockResolvedValue(
+                orderCreated(3499, { listSubtotal: 3400, subtotal: 3400, total: 3499 })
+            );
+            vi.mocked(apiClient.confirmCheckoutPayment).mockResolvedValue({
+                mode: "confirmed",
+                booking: { id: "booking-1", total: 3499 },
+            });
+            const { result } = renderHook(() => useBookingWorkflow());
+            await waitForReady(result);
+            fillForm(result);
+            await act(async () => {
+                await result.current.handleCheckout();
+            });
+            expect(lastRazorpayOptions?.amount).toBe(349_900);
+
+            await act(async () => {
+                lastRazorpayOptions?.handler({
+                    razorpay_order_id: "order_123",
+                    razorpay_payment_id: "pay_1",
+                    razorpay_signature: "sig_1",
+                });
+            });
+
+            await waitFor(() => expect(result.current.step).toBe(3));
+            expect(result.current.confirmedOptionSummary).toBe("2 × With sugar, 1 × Without sugar");
+            expect(findConfirmedBooking(window.localStorage, "h1", Date.now())?.optionSummary).toBe(
+                "2 × With sugar, 1 × Without sugar"
+            );
+        });
+
+        it("leaves a workshop without options exactly as before", async () => {
+            vi.mocked(apiClient.getWorkshopById).mockResolvedValue({
+                workshop: bookingTestWorkshop,
+                source: "supabase",
+            });
+            const { result } = renderHook(() => useBookingWorkflow());
+            await waitForReady(result);
+
+            expect(result.current.hasPriceOptions).toBe(false);
+            expect(result.current.optionChoiceRequired).toBe(false);
+            expect(result.current.selectedOptionCounts).toBeNull();
+            expect(result.current.priceLines?.optionLines).toEqual([]);
+            expect(result.current.selectedOptionSummary).toBe("");
+        });
+    });
 });

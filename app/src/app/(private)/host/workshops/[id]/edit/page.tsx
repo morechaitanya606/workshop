@@ -18,6 +18,8 @@ import {
 } from "@/lib/api-client";
 import { workshopUpdateSchema } from "@/lib/validators";
 import { isSupportedWorkshopImageUrl } from "@/lib/workshop-media";
+import PriceOptionsEditor from "@/components/workshop-form/PriceOptionsEditor";
+import { usePriceOptionsField } from "@/components/workshop-form/use-price-options-field";
 
 function toList(value: string) {
     return value
@@ -175,6 +177,8 @@ export default function HostEditWorkshopPage() {
     });
     const [categorySelection, setCategorySelection] = useState("");
     const [customCategory, setCustomCategory] = useState("");
+    const priceOptions = usePriceOptionsField();
+    const { load: loadPriceOptions } = priceOptions;
     const coverPreviewEntry = form.coverImage.trim();
     const coverPreview = isSupportedWorkshopImageUrl(coverPreviewEntry) ? coverPreviewEntry : "";
     const galleryPreviewEntries = toList(form.galleryImages);
@@ -192,13 +196,14 @@ export default function HostEditWorkshopPage() {
             const isKnownCategory = categoryOptions.some((item) => item.label === nextCategory);
 
             setForm(workshopToFormValues(workshop));
+            loadPriceOptions(workshop.priceOptions, { saved: true });
             setApprovalStatus(workshop.approvalStatus);
             setCategorySelection(
                 nextCategory ? (isKnownCategory ? nextCategory : "__other__") : ""
             );
             setCustomCategory(isKnownCategory ? "" : nextCategory);
         },
-        [categoryOptions]
+        [categoryOptions, loadPriceOptions]
     );
 
     const renderImagePreview = (src: string, alt: string, onCrop?: () => void) => (
@@ -414,12 +419,14 @@ export default function HostEditWorkshopPage() {
             setError("Approved workshops cannot be edited by hosts.");
             return;
         }
+        const priceOptionsOk = priceOptions.validate();
 
         const payload = {
             title: form.title.trim(),
             description: form.description.trim(),
             category: form.category.trim(),
-            price: Number(form.price),
+            // With price options the plain price is the lowest option (the server sets it too).
+            price: priceOptions.enabled ? (priceOptions.lowestPrice ?? 1) : Number(form.price),
             location: form.location.trim(),
             city: form.city.trim(),
             duration: form.duration.trim(),
@@ -457,12 +464,18 @@ export default function HostEditWorkshopPage() {
             earlyBirdDaysAfterListing: form.earlyBirdDaysAfterListing
                 ? Number(form.earlyBirdDaysAfterListing)
                 : 0,
+            ...priceOptions.payloadField("edit"),
         };
 
         const validation = workshopUpdateSchema.safeParse(payload);
-        if (!validation.success) {
+        if (!validation.success || !priceOptionsOk) {
             const nextFieldErrors: Partial<Record<keyof WorkshopEditForm, string>> = {};
-            for (const issue of validation.error.issues) {
+            const issues = validation.success ? [] : validation.error.issues;
+            const priceOptionsIssue = issues.find((issue) => issue.path[0] === "priceOptions");
+            if (priceOptionsOk && priceOptionsIssue) {
+                priceOptions.setServerError(priceOptionsIssue.message);
+            }
+            for (const issue of issues) {
                 const [pathRoot, pathNested] = issue.path;
                 let field: keyof WorkshopEditForm | null = null;
 
@@ -663,12 +676,27 @@ export default function HostEditWorkshopPage() {
                             </label>
                             <input
                                 type="number"
-                                value={form.price}
+                                value={
+                                    priceOptions.enabled
+                                        ? String(priceOptions.lowestPrice ?? "")
+                                        : form.price
+                                }
                                 onChange={(e) => update("price", e.target.value)}
-                                className="w-full bg-cream-100 border border-gray-200 rounded-xl px-4 py-3 text-sm font-inter"
-                                required
+                                disabled={priceOptions.enabled}
+                                className="w-full bg-cream-100 border border-gray-200 rounded-xl px-4 py-3 text-sm font-inter disabled:opacity-60"
+                                required={!priceOptions.enabled}
                             />
-                            {renderFieldError("price")}
+                            {priceOptions.enabled ? (
+                                <p className="mt-1 text-xs font-inter text-dark-muted">
+                                    Set by the price options below (the lowest option price).
+                                </p>
+                            ) : (
+                                renderFieldError("price")
+                            )}
+                        </div>
+
+                        <div className="md:col-span-2">
+                            <PriceOptionsEditor field={priceOptions} disabled={saving} />
                         </div>
 
                         <div className="md:col-span-2 border-b border-gray-100 pb-3 pt-3">

@@ -11,7 +11,16 @@ import type { SupabaseServerClient } from "@/lib/supabase-server";
 import {
     getWorkshopApprovalStatus,
     isMissingApprovalStatusColumnError,
+    isMissingColumnError,
 } from "@/lib/workshop-approval-compat";
+import {
+    cleanPriceOptionCounts,
+    hasPriceOptions,
+    parsePriceOptions,
+    priceOptionCountsProblem,
+    type PriceOption,
+    type PriceOptionCounts,
+} from "@/lib/price-options";
 import {
     BOOKINGS_CLOSED_CODE,
     BOOKINGS_CLOSED_MESSAGE,
@@ -139,6 +148,34 @@ function holdRpcErrorResponse(error: { message?: string }) {
     });
 }
 
+/**
+ * The workshop's price options. A database without the price-options migration has none
+ * (ok, []). Any other failure, or a list that cannot be read exactly, is not ok: a seat is
+ * then not held, because the price could not be worked out.
+ */
+async function loadWorkshopPriceOptions(
+    serviceClient: SupabaseServerClient,
+    workshopId: string
+): Promise<{ ok: true; options: PriceOption[] } | { ok: false }> {
+    const { data, error } = await serviceClient
+        .from("workshops")
+        .select("price_options")
+        .eq("id", workshopId)
+        .maybeSingle();
+    if (error) {
+        return isMissingColumnError(error) ? { ok: true, options: [] } : { ok: false };
+    }
+    if (!data) return { ok: true, options: [] };
+    const options = parsePriceOptions((data as { price_options?: unknown }).price_options);
+    return options ? { ok: true, options } : { ok: false };
+}
+
+const PRICE_OPTION_MESSAGES: Record<string, string> = {
+    PRICE_OPTION_REQUIRED: "Choose an option for each seat.",
+    PRICE_OPTION_UNKNOWN: "The options for this workshop have changed. Please choose again.",
+    PRICE_OPTION_GUESTS_MISMATCH: "Choose an option for each seat.",
+};
+
 type WorkshopTimingRow = {
     id: string;
     date: string;
@@ -244,16 +281,16 @@ export async function POST(request: NextRequest) {
         return parsed.response;
     }
 
-    const { workshopId, guests } = parsed.data;
+    const { workshopId, guests, priceOptionCounts } = parsed.data;
 
     try {
         // Side by side: the closed-list read adds no wait to a normal hold.
-        const [{ data: workshopTiming, error: timingError }, closedWorkshopIds] = await Promise.all(
-            [
+        const [{ data: workshopTiming, error: timingError }, closedWorkshopIds, priceOptions] =
+            await Promise.all([
                 loadWorkshopTimingWithApprovalCompat(serviceClient, workshopId),
                 readClosedWorkshopIdsWithinDeadline(serviceClient),
-            ]
-        );
+                loadWorkshopPriceOptions(serviceClient, workshopId),
+            ]);
 
         if (timingError || !workshopTiming) {
             return jsonError("Workshop not found.", 404);
@@ -276,6 +313,29 @@ export async function POST(request: NextRequest) {
                 code: "BOOKING_CLOSED",
                 cutoffHours: BOOKING_CUTOFF_HOURS,
             });
+        }
+
+        // Price options: every seat needs one, and the choice is stored on the hold, where
+        // checkout and confirm_booking_from_hold read it (never from a later request).
+        if (!priceOptions.ok) {
+            return jsonError("Could not reserve seats right now. Please try again.", 503, {
+                code: "HOLD_UNAVAILABLE",
+            });
+        }
+        let holdOptionCounts: PriceOptionCounts | null = null;
+        if (hasPriceOptions(priceOptions.options)) {
+            const problem = priceOptionCountsProblem(
+                priceOptions.options,
+                priceOptionCounts,
+                guests
+            );
+            if (problem) {
+                return jsonError(PRICE_OPTION_MESSAGES[problem], 409, {
+                    code: problem,
+                    priceOptions: priceOptions.options,
+                });
+            }
+            holdOptionCounts = cleanPriceOptionCounts(priceOptions.options, priceOptionCounts);
         }
 
         // Releasing the caller's own superseded hold is now part of create_booking_hold, in
@@ -431,6 +491,25 @@ export async function POST(request: NextRequest) {
             holdId = insertedHold.id;
         }
 
+        if (holdOptionCounts) {
+            const { error: countsError } = await serviceClient
+                .from("booking_holds")
+                .update({ price_option_counts: holdOptionCounts })
+                .eq("id", holdId)
+                .eq("user_id", auth.user.id);
+            if (countsError) {
+                // A hold without its options cannot be priced: give the seats back.
+                await serviceClient
+                    .from("booking_holds")
+                    .update({ status: "released" })
+                    .eq("id", holdId)
+                    .eq("user_id", auth.user.id);
+                return jsonError("Could not reserve seats right now. Please try again.", 503, {
+                    code: "HOLD_UNAVAILABLE",
+                });
+            }
+        }
+
         const { data: holdRecord, error: holdError } = await serviceClient
             .from("booking_holds")
             .select(
@@ -459,7 +538,8 @@ export async function POST(request: NextRequest) {
         }
 
         return NextResponse.json({
-            hold: holdRecord,
+            hold: { ...holdRecord, price_option_counts: holdOptionCounts },
+            priceOptions: priceOptions.options,
             holdDurationMinutes: HOLD_DURATION_MINUTES,
         });
     } catch (error) {

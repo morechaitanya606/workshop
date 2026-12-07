@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { PublicOffer } from "@/lib/offers";
+import { encodePriceOptionCounts, type PriceOptionCounts } from "@/lib/price-options";
 import { codeNeedsRecheck, type AppliedCode } from "./workshop-pricing";
 
 /** POST /api/coupons/validate gets this long before the visitor is told to try again. */
@@ -68,9 +69,12 @@ export async function checkWorkshopCode(input: {
     guests: number;
     /** Subtotal after Early Bird: the minimum order is measured on it. */
     subtotal: number;
+    /** Guests per price option, for a workshop with options (the server prices per option). */
+    priceOptionCounts?: PriceOptionCounts | null;
     accessToken: string;
     timeoutMs?: number;
 }): Promise<CodeCheckResult> {
+    const optionKey = encodePriceOptionCounts(input.priceOptionCounts);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), input.timeoutMs ?? CODE_CHECK_TIMEOUT_MS);
     try {
@@ -85,6 +89,7 @@ export async function checkWorkshopCode(input: {
                 workshopId: input.workshopId,
                 subtotal: input.subtotal,
                 guests: input.guests,
+                ...(optionKey ? { priceOptionCounts: input.priceOptionCounts } : {}),
             }),
             signal: controller.signal,
         });
@@ -106,6 +111,7 @@ export async function checkWorkshopCode(input: {
                     discountType: data.type,
                     discountValue,
                     guests: input.guests,
+                    ...(optionKey ? { optionKey } : {}),
                 },
             };
         }
@@ -152,10 +158,14 @@ export function useWorkshopCode(options: {
     guests: number;
     /** Current subtotal after Early Bird (sent with every check). */
     subtotal: number;
+    /** Guests per price option, for a workshop with options (sent with every check). */
+    priceOptionCounts?: PriceOptionCounts | null;
     /** The workshop's public offers: a code of one of them needs no new check. */
     offers: ReadonlyArray<PublicOffer>;
 }) {
     const { workshopId, accessToken, isSignedIn, guests, subtotal, offers } = options;
+    const priceOptionCounts = options.priceOptionCounts ?? null;
+    const optionKey = encodePriceOptionCounts(priceOptionCounts);
     const [applied, setApplied] = useState<AppliedCode | null>(null);
     const [applyingCode, setApplyingCode] = useState<string | null>(null);
     const [error, setError] = useState<string | null>(null);
@@ -163,8 +173,8 @@ export function useWorkshopCode(options: {
     /** The code to put back in the input after a failed check, so one tap retries it. */
     const [retryCode, setRetryCode] = useState<string | null>(null);
     const requestRef = useRef(0);
-    const latest = useRef({ guests, subtotal });
-    latest.current = { guests, subtotal };
+    const latest = useRef({ guests, subtotal, priceOptionCounts });
+    latest.current = { guests, subtotal, priceOptionCounts };
 
     useEffect(() => {
         return () => {
@@ -199,6 +209,7 @@ export function useWorkshopCode(options: {
                 workshopId,
                 guests: latest.current.guests,
                 subtotal: latest.current.subtotal,
+                priceOptionCounts: latest.current.priceOptionCounts,
                 accessToken,
             });
             if (requestId !== requestRef.current) return false;
@@ -225,7 +236,7 @@ export function useWorkshopCode(options: {
         setRetryCode(null);
     }, []);
 
-    const needsRecheck = codeNeedsRecheck(applied, offers, guests);
+    const needsRecheck = codeNeedsRecheck(applied, offers, guests, optionKey);
     useEffect(() => {
         if (!applied || !needsRecheck) return;
         if (!accessToken) {
@@ -242,6 +253,7 @@ export function useWorkshopCode(options: {
                 workshopId,
                 guests: latest.current.guests,
                 subtotal: latest.current.subtotal,
+                priceOptionCounts: latest.current.priceOptionCounts,
                 accessToken,
             }).then((result) => {
                 if (requestId !== requestRef.current) return;
@@ -259,7 +271,7 @@ export function useWorkshopCode(options: {
             });
         }, CODE_RECHECK_DELAY_MS);
         return () => clearTimeout(timer);
-    }, [accessToken, applied, guests, needsRecheck, workshopId]);
+    }, [accessToken, applied, guests, needsRecheck, optionKey, workshopId]);
 
     return {
         applied,

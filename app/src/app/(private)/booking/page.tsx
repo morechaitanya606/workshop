@@ -13,6 +13,7 @@ import SeatMap from "@/components/booking/SeatMap";
 import { useToast } from "@/components/ToastProvider";
 import { parseDurationToMinutes, type CalendarEventData } from "@/lib/calendar";
 import { usePlatformSettings } from "@/lib/platform-settings-context";
+import { describePriceOptionLines } from "@/lib/price-options";
 import { BOOKINGS_CLOSED_MESSAGE } from "@/lib/workshop-availability";
 import { googleMapsLinkOf, isWebUrl } from "@/lib/workshop-media";
 import BookingConfirmation from "./BookingConfirmation";
@@ -23,6 +24,7 @@ import BookingMobileBar, { MOBILE_SUMMARY_ID } from "./BookingMobileBar";
 import BookingOrderSummary from "./BookingOrderSummary";
 import BookingReview from "./BookingReview";
 import BookingStepIndicator from "./BookingStepIndicator";
+import PriceOptionPicker from "./PriceOptionPicker";
 import type { RazorpayInstance, RazorpayOptions } from "./types";
 
 import { useBookingWorkflow, type ConfirmStatus } from "./useBookingWorkflow";
@@ -100,6 +102,13 @@ function BookingContent() {
         seatChangePending,
         setDraftGuests,
         resetDraftGuests,
+        priceOptions,
+        hasPriceOptions,
+        selectedOptionCounts,
+        setDraftOptionCount,
+        optionChoiceRequired,
+        selectedOptionSummary,
+        heldOptionSummary,
         isUpdatingSeats,
         seatError,
         reholdSeats,
@@ -120,6 +129,7 @@ function BookingContent() {
         confirmedBooking,
         confirmedGuests,
         confirmedAttendeeName,
+        confirmedOptionSummary,
     } = useBookingWorkflow();
 
     const stepLabels = ["Details", "Review & pay", "Confirmation"];
@@ -295,6 +305,7 @@ function BookingContent() {
                             attendeeName={attendeeName}
                             location={locationDetails}
                             bookingId={confirmedBooking?.id ?? ""}
+                            optionSummary={confirmedOptionSummary}
                         />
                     </div>
                     <Footer />
@@ -356,6 +367,9 @@ function BookingContent() {
     }
 
     const seatsLocked = submitting || awaitingConfirmation || step === 2;
+    const seatsLockedReason = seatsLocked
+        ? "Seats are locked while your payment is in progress."
+        : undefined;
     const holdReady = Boolean(holdId) && !holdExpired;
     // The duplicate "seat hold expired" error is already covered by the timer panel, and a
     // paid order's messages live in the recovery panel.
@@ -368,13 +382,22 @@ function BookingContent() {
 
     const detailsCtaLabel = isUpdatingSeats
         ? "Updating seats..."
-        : seatChangePending
-          ? "Update seats first"
-          : !holdReady
-            ? "Hold your seats first"
-            : "Continue to review";
+        : optionChoiceRequired
+          ? "Confirm your options first"
+          : seatChangePending
+            ? hasPriceOptions
+                ? "Update your options first"
+                : "Update seats first"
+            : !holdReady
+              ? "Hold your seats first"
+              : "Continue to review";
     const detailsCtaDisabled = isUpdatingSeats || seatChangePending || !holdReady;
     const communityUrl = settings.whatsapp_community_url?.trim() || undefined;
+    // The options in the total, for the phone bar ("2 × With sugar, 1 × Without sugar").
+    const mobileOptionSummary = describePriceOptionLines(priceLines?.optionLines ?? []);
+    // The bar grows by a row for "You save" and one for the options.
+    const mobileBarExtraRows =
+        ((priceLines?.savings ?? 0) > 0 ? 1 : 0) + (mobileOptionSummary ? 1 : 0);
 
     const summary = (
         <BookingOrderSummary
@@ -413,26 +436,40 @@ function BookingContent() {
             )}
             {seatChangePending && (
                 <div className="mt-3 flex flex-col gap-3 rounded-xl border border-terracotta-200 bg-terracotta-50 px-3.5 py-3 sm:flex-row sm:items-center sm:justify-between">
-                    <p className="text-sm font-inter text-terracotta-900">
-                        Change from{" "}
-                        <strong>
-                            {guests} {guests === 1 ? "seat" : "seats"}
-                        </strong>{" "}
-                        to{" "}
-                        <strong>
-                            {selectedGuests} {selectedGuests === 1 ? "seat" : "seats"}
-                        </strong>
-                        ? Your hold restarts with a fresh timer.
-                    </p>
+                    {optionChoiceRequired ? (
+                        <p className="text-sm font-inter text-terracotta-900">
+                            Confirm your choice: <strong>{selectedOptionSummary}</strong>. Your
+                            seats are held again with it.
+                        </p>
+                    ) : hasPriceOptions ? (
+                        <p className="text-sm font-inter text-terracotta-900">
+                            Change to <strong>{selectedOptionSummary}</strong>? Your hold restarts
+                            with a fresh timer.
+                        </p>
+                    ) : (
+                        <p className="text-sm font-inter text-terracotta-900">
+                            Change from{" "}
+                            <strong>
+                                {guests} {guests === 1 ? "seat" : "seats"}
+                            </strong>{" "}
+                            to{" "}
+                            <strong>
+                                {selectedGuests} {selectedGuests === 1 ? "seat" : "seats"}
+                            </strong>
+                            ? Your hold restarts with a fresh timer.
+                        </p>
+                    )}
                     <div className="flex shrink-0 items-center gap-2">
-                        <button
-                            type="button"
-                            onClick={resetDraftGuests}
-                            disabled={isUpdatingSeats}
-                            className="rounded-full px-3.5 py-2 text-sm font-inter font-semibold text-dark-secondary transition-colors hover:bg-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-terracotta disabled:opacity-50"
-                        >
-                            Undo
-                        </button>
+                        {!optionChoiceRequired && (
+                            <button
+                                type="button"
+                                onClick={resetDraftGuests}
+                                disabled={isUpdatingSeats}
+                                className="rounded-full px-3.5 py-2 text-sm font-inter font-semibold text-dark-secondary transition-colors hover:bg-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-terracotta disabled:opacity-50"
+                            >
+                                Undo
+                            </button>
+                        )}
                         <button
                             type="button"
                             onClick={() => void reholdSeats()}
@@ -442,7 +479,11 @@ function BookingContent() {
                             {isUpdatingSeats && (
                                 <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
                             )}
-                            Update seats
+                            {optionChoiceRequired
+                                ? "Confirm options"
+                                : hasPriceOptions
+                                  ? "Update options"
+                                  : "Update seats"}
                         </button>
                     </div>
                 </div>
@@ -458,9 +499,11 @@ function BookingContent() {
                 bar grows by a "You save" row when a discount applies. */}
             <main
                 className={`min-h-screen bg-cream lg:pb-0 ${
-                    (priceLines?.savings ?? 0) > 0
-                        ? "pb-[calc(5.75rem+env(safe-area-inset-bottom,0px))]"
-                        : "pb-[calc(4.75rem+env(safe-area-inset-bottom,0px))]"
+                    mobileBarExtraRows >= 2
+                        ? "pb-[calc(6.75rem+env(safe-area-inset-bottom,0px))]"
+                        : mobileBarExtraRows === 1
+                          ? "pb-[calc(5.75rem+env(safe-area-inset-bottom,0px))]"
+                          : "pb-[calc(4.75rem+env(safe-area-inset-bottom,0px))]"
                 }`}
             >
                 <Navbar />
@@ -635,20 +678,31 @@ function BookingContent() {
                                             />
                                         </div>
                                         <div className="card-section !p-4 sm:!p-6">
-                                            <SeatMap
-                                                maxSeats={workshop.maxSeats}
-                                                seatsRemaining={seatsRemaining}
-                                                guests={selectedGuests}
-                                                maxGuests={maxSelectableGuests}
-                                                onGuestsChange={setDraftGuests}
-                                                disabled={seatsLocked || isUpdatingSeats}
-                                                disabledReason={
-                                                    seatsLocked
-                                                        ? "Seats are locked while your payment is in progress."
-                                                        : undefined
-                                                }
-                                                footer={seatChangeBar}
-                                            />
+                                            {hasPriceOptions && selectedOptionCounts ? (
+                                                // One -/+ per price option ("With sugar" /
+                                                // "Without sugar"): each guest has one.
+                                                <PriceOptionPicker
+                                                    options={priceOptions}
+                                                    counts={selectedOptionCounts}
+                                                    maxGuests={maxSelectableGuests}
+                                                    seatsRemaining={seatsRemaining}
+                                                    onChange={setDraftOptionCount}
+                                                    disabled={seatsLocked || isUpdatingSeats}
+                                                    disabledReason={seatsLockedReason}
+                                                    footer={seatChangeBar}
+                                                />
+                                            ) : (
+                                                <SeatMap
+                                                    maxSeats={workshop.maxSeats}
+                                                    seatsRemaining={seatsRemaining}
+                                                    guests={selectedGuests}
+                                                    maxGuests={maxSelectableGuests}
+                                                    onGuestsChange={setDraftGuests}
+                                                    disabled={seatsLocked || isUpdatingSeats}
+                                                    disabledReason={seatsLockedReason}
+                                                    footer={seatChangeBar}
+                                                />
+                                            )}
                                         </div>
                                         <BookingContinueButton
                                             isBusy={isUpdatingSeats}
@@ -672,6 +726,7 @@ function BookingContent() {
                                             total={total}
                                             priceChange={priceChange}
                                             notice={notice}
+                                            optionSummary={heldOptionSummary || undefined}
                                         />
                                     </div>
                                 )}
@@ -713,6 +768,7 @@ function BookingContent() {
                     awaitingConfirmation={awaitingConfirmation}
                     confirmBusy={confirmBusy}
                     onPay={() => void handleCheckout()}
+                    optionSummary={mobileOptionSummary || undefined}
                 />
 
                 <Footer />

@@ -8,6 +8,8 @@ import { useImageCropper } from "@/components/ImageCropper";
 import ExistingHostPicker from "@/components/workshop-form/ExistingHostPicker";
 import ExistingWorkshopPicker from "@/components/workshop-form/ExistingWorkshopPicker";
 import SessionSlotsEditor from "@/components/workshop-form/SessionSlotsEditor";
+import PriceOptionsEditor from "@/components/workshop-form/PriceOptionsEditor";
+import { usePriceOptionsField } from "@/components/workshop-form/use-price-options-field";
 import { categories, PAST_EVENTS_CATEGORY_ID, type Workshop } from "@/lib/data";
 import { useAuth } from "@/lib/auth-context";
 import AdminShell from "@/components/admin/AdminShell";
@@ -136,6 +138,7 @@ function AdminCreateWorkshopForm() {
     const [customCategory, setCustomCategory] = useState("");
     const [slots, setSlots] = useState<SessionSlotForm[]>(() => [createSessionSlot()]);
     const [slotErrors, setSlotErrors] = useState<Record<string, string>>({});
+    const priceOptions = usePriceOptionsField();
     const [prefillSource, setPrefillSource] = useState<{ id: string; title: string } | null>(null);
     const [prefillError, setPrefillError] = useState<string | null>(null);
 
@@ -143,6 +146,7 @@ function AdminCreateWorkshopForm() {
     const applyPrefill = (workshop: Workshop) => {
         const prefill = mapWorkshopToFormPrefill(workshop);
         setForm((prev) => ({ ...prev, ...prefill }));
+        priceOptions.load(workshop.priceOptions);
         const category = getCategorySelectionState(
             prefill.category,
             categoryOptions.map((item) => item.label)
@@ -379,12 +383,14 @@ function AdminCreateWorkshopForm() {
         const whatYouLearn = toList(form.whatYouLearn);
         const materialsProvided = toList(form.materialsProvided);
         const badgeLabels = toList(form.badgeLabels);
+        const priceOptionsOk = priceOptions.validate();
 
         const payload = {
             title: form.title.trim(),
             description: form.description.trim(),
             category: form.category.trim(),
-            price: Number(form.price),
+            // With price options the plain price is the lowest option (the server sets it too).
+            price: priceOptions.enabled ? (priceOptions.lowestPrice ?? 1) : Number(form.price),
             location: form.location.trim(),
             city: form.city.trim(),
             duration: form.duration.trim(),
@@ -421,6 +427,7 @@ function AdminCreateWorkshopForm() {
             earlyBirdDaysAfterListing: form.earlyBirdDaysAfterListing
                 ? Number(form.earlyBirdDaysAfterListing)
                 : 0,
+            ...priceOptions.payloadField("create"),
         };
 
         // Slot checks run on their own too, so past/duplicate slots are flagged together with
@@ -431,9 +438,13 @@ function AdminCreateWorkshopForm() {
         );
 
         const validation = adminWorkshopCreateSchema.safeParse(payload);
-        if (!validation.success || Object.keys(slotCheckErrors).length > 0) {
+        if (!validation.success || Object.keys(slotCheckErrors).length > 0 || !priceOptionsOk) {
             const nextFieldErrors: Partial<Record<keyof CreateWorkshopForm, string>> = {};
             const issues = validation.success ? [] : validation.error.issues;
+            const priceOptionsIssue = issues.find((issue) => issue.path[0] === "priceOptions");
+            if (priceOptionsOk && priceOptionsIssue) {
+                priceOptions.setServerError(priceOptionsIssue.message);
+            }
             setSlotErrors({ ...collectSessionErrors(issues), ...slotCheckErrors });
             for (const issue of issues) {
                 const [pathRoot, pathNested] = issue.path;
@@ -603,12 +614,27 @@ function AdminCreateWorkshopForm() {
                         </label>
                         <input
                             type="number"
-                            value={form.price}
+                            value={
+                                priceOptions.enabled
+                                    ? String(priceOptions.lowestPrice ?? "")
+                                    : form.price
+                            }
                             onChange={(e) => update("price", e.target.value)}
-                            className="w-full bg-cream-100 border border-gray-200 rounded-xl px-4 py-3 text-sm font-inter"
-                            required
+                            disabled={priceOptions.enabled}
+                            className="w-full bg-cream-100 border border-gray-200 rounded-xl px-4 py-3 text-sm font-inter disabled:opacity-60"
+                            required={!priceOptions.enabled}
                         />
-                        {renderFieldError("price")}
+                        {priceOptions.enabled ? (
+                            <p className="mt-1 text-xs font-inter text-dark-muted">
+                                Set by the price options below (the lowest option price).
+                            </p>
+                        ) : (
+                            renderFieldError("price")
+                        )}
+                    </div>
+
+                    <div className="md:col-span-2">
+                        <PriceOptionsEditor field={priceOptions} disabled={saving} />
                     </div>
 
                     <div className="md:col-span-2 border-b border-gray-100 pb-3 pt-3">

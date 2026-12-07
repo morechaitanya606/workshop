@@ -2,6 +2,7 @@ import type { Workshop } from "@/lib/data";
 import type { Json, Tables, TablesInsert } from "@/lib/database.types";
 import type { SupabaseServerClient } from "@/lib/supabase-server";
 import { isMissingColumnError } from "@/lib/workshop-approval-compat";
+import { readPriceOptions } from "@/lib/price-options";
 
 /**
  * The reusable half of a workshop, stored once: `host_profiles` (one row per host) and
@@ -111,6 +112,7 @@ export function mapTemplateRowToWorkshop(
         earlyBirdDiscountType: row.early_bird_discount_type,
         earlyBirdDiscountValue: row.early_bird_discount_value,
         earlyBirdDaysAfterListing: row.early_bird_days_after_listing,
+        priceOptions: readPriceOptions((row as { price_options?: unknown }).price_options),
         createdAt: lastUsed || undefined,
     };
 }
@@ -289,6 +291,14 @@ async function upsertWorkshopTemplate(
         early_bird_discount_value: row.early_bird_discount_value ?? 0,
         early_bird_days_after_listing: row.early_bird_days_after_listing ?? 0,
     };
+    // Always written, [] included (a created row without the key has no options): a new batch
+    // of the same workshop without options must clear the template's old ones, or "start from
+    // an existing workshop" brings them back. A database without the price-options migration
+    // gets a retry without the column, but only when there are no options to lose.
+    const priceOptions = Array.isArray(row.price_options) ? row.price_options : [];
+    const withOptions = { ...details, price_options: priceOptions };
+    const retryWithoutOptions = (error: unknown) =>
+        priceOptions.length === 0 && isMissingColumnError(error);
 
     const existing = await client
         .from("workshop_templates")
@@ -297,19 +307,32 @@ async function upsertWorkshopTemplate(
         .maybeSingle();
     if (existing.error) throw existing.error;
     if (existing.data) {
-        const { error } = await client
+        let { error } = await client
             .from("workshop_templates")
-            .update(details)
+            .update(withOptions)
             .eq("id", existing.data.id);
+        if (error && retryWithoutOptions(error)) {
+            ({ error } = await client
+                .from("workshop_templates")
+                .update(details)
+                .eq("id", existing.data.id));
+        }
         if (error) throw error;
         return existing.data.id;
     }
 
-    const inserted = await client
+    let inserted = await client
         .from("workshop_templates")
-        .insert({ ...details, template_key: templateKey, created_by: createdBy })
+        .insert({ ...withOptions, template_key: templateKey, created_by: createdBy })
         .select("id")
         .single();
+    if (inserted.error && retryWithoutOptions(inserted.error)) {
+        inserted = await client
+            .from("workshop_templates")
+            .insert({ ...details, template_key: templateKey, created_by: createdBy })
+            .select("id")
+            .single();
+    }
     if (!inserted.error) return inserted.data.id;
 
     if (inserted.error.code === "23505") {

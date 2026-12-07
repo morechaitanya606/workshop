@@ -2,6 +2,7 @@ import { Button, Text } from "@react-email/components";
 import * as React from "react";
 import { getAppUrl } from "@/lib/env";
 import { EmailLayout } from "./components/Layout";
+import { describePriceOptionLines } from "@/lib/price-options";
 
 interface BookingConfirmationEmailProps {
     firstName: string;
@@ -10,6 +11,8 @@ interface BookingConfirmationEmailProps {
     time: string;
     location: string;
     guests: number;
+    /** Price options bought, e.g. 2 x "With sugar"; empty or absent for a plain price. */
+    priceOptions?: Array<{ label: string; guests: number }>;
 }
 
 export function BookingConfirmationEmail({
@@ -19,6 +22,7 @@ export function BookingConfirmationEmail({
     time,
     location,
     guests,
+    priceOptions = [],
 }: BookingConfirmationEmailProps) {
     const previewText = `Your booking for ${workshopTitle} is confirmed!`;
     const baseUrl = getAppUrl();
@@ -45,6 +49,11 @@ export function BookingConfirmationEmail({
                 <Text style={detailItem}>
                     <strong>Guests:</strong> {guests}
                 </Text>
+                {priceOptions.length > 0 ? (
+                    <Text style={detailItem}>
+                        <strong>Options:</strong> {describePriceOptionLines(priceOptions)}
+                    </Text>
+                ) : null}
             </div>
 
             <Text style={paragraph}>

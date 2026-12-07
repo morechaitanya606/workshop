@@ -46,6 +46,10 @@ export interface WorkshopMobileBookingBarProps {
     workshopPrice: number;
     /** The one-guest offer price, as the cards show it; null when nothing is discounted. */
     headline: CardOffer | null;
+    /** The price is the lowest of several price options: it reads "From". */
+    fromPrice?: boolean;
+    /** A workshop with price options and every seat stepped down to 0: nothing to book. */
+    noSeatsChosen?: boolean;
     workshopDate: string;
     formattedWorkshopTime: string;
     seatAvailabilityLabel: string;
@@ -65,6 +69,8 @@ export default function WorkshopMobileBookingBar({
     isSoldOut,
     workshopPrice,
     headline,
+    fromPrice = false,
+    noSeatsChosen = false,
     workshopDate,
     formattedWorkshopTime,
     seatAvailabilityLabel,
@@ -97,6 +103,11 @@ export default function WorkshopMobileBookingBar({
                         {struck && (
                             <span className="mr-2 text-xs font-inter text-dark-muted line-through">
                                 {formatCurrency(struck.listPrice)}
+                            </span>
+                        )}
+                        {fromPrice && (
+                            <span className="mr-1 text-xs font-inter font-semibold text-dark-muted">
+                                From
                             </span>
                         )}
                         <span className="font-playfair text-lg font-bold text-dark">
@@ -143,7 +154,8 @@ export default function WorkshopMobileBookingBar({
                     ) : user ? (
                         <button
                             onClick={onBooking}
-                            disabled={bookingLoading}
+                            disabled={bookingLoading || noSeatsChosen}
+                            title={noSeatsChosen ? "Choose at least one seat." : undefined}
                             className="btn-primary shrink-0 !py-2.5 !px-5 text-sm disabled:opacity-60"
                         >
                             {bookingLoading ? "Reserving..." : "Reserve Spot"}

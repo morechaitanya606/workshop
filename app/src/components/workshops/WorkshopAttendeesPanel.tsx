@@ -10,6 +10,18 @@ import {
     type WorkshopAttendee,
 } from "@/lib/api-client";
 import { useAuth } from "@/lib/auth-context";
+import { describePriceOptionLines } from "@/lib/price-options";
+
+/** Guests per price option across all bookings, in first-seen order: what to prepare. */
+function totalsByPriceOption(attendees: WorkshopAttendee[]) {
+    const totals = new Map<string, number>();
+    for (const attendee of attendees) {
+        for (const line of attendee.price_options ?? []) {
+            totals.set(line.label, (totals.get(line.label) ?? 0) + line.guests);
+        }
+    }
+    return [...totals].map(([label, guests]) => ({ label, guests }));
+}
 
 type WorkshopAttendeesPanelProps = {
     workshopId: string;
@@ -90,6 +102,7 @@ export default function WorkshopAttendeesPanel({
     const checkedInGuests = attendees
         .filter((attendee) => attendee.attended)
         .reduce((sum, attendee) => sum + Number(attendee.guests || 0), 0);
+    const optionTotals = totalsByPriceOption(attendees);
 
     return (
         <>
@@ -111,6 +124,18 @@ export default function WorkshopAttendeesPanel({
                         {checkedInGuests} checked in
                     </div>
                 </div>
+                {optionTotals.length > 0 ? (
+                    <div className="mt-3 flex flex-wrap gap-2" aria-label="Guests per price option">
+                        {optionTotals.map((total) => (
+                            <span
+                                key={total.label}
+                                className="rounded-full border border-gray-200 bg-cream-50 px-3 py-1 text-xs font-semibold text-dark-secondary"
+                            >
+                                {total.label}: {total.guests}
+                            </span>
+                        ))}
+                    </div>
+                ) : null}
             </div>
 
             {loading ? (
@@ -171,6 +196,13 @@ export default function WorkshopAttendeesPanel({
                                             <span className="inline-flex h-6 w-6 items-center justify-center rounded-full border border-gray-200 bg-cream-100 text-xs font-semibold text-dark">
                                                 {attendee.guests}
                                             </span>
+                                            {attendee.price_options?.length ? (
+                                                <p className="mt-1 text-xs text-dark-muted">
+                                                    {describePriceOptionLines(
+                                                        attendee.price_options
+                                                    )}
+                                                </p>
+                                            ) : null}
                                         </td>
                                         <td className="p-4 text-right align-middle">
                                             <button

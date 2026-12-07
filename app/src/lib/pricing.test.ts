@@ -481,6 +481,7 @@ describe("computeQuote", () => {
         expect(quote).toEqual({
             listUnitPrice: 1999,
             guests: 2,
+            optionLines: [],
             listSubtotal: 3998,
             earlyBirdDiscount: 399, // floor(399.8)
             subtotalAfterEarlyBird: 3599,
@@ -671,5 +672,132 @@ describe("couponFromRow", () => {
         expect(couponFromRow({ ...row, applicable_workshop_ids: "w1" })).toBeNull();
         expect(couponFromRow({ ...row, applicable_categories: [1] })).toBeNull();
         expect(couponFromRow({ ...row, max_uses: "many" })).toBeNull();
+    });
+});
+
+describe("price options (each guest picks an option)", () => {
+    // Same numbers as confirm_booking_from_hold in
+    // 20261207120000_workshop_price_options.sql: list subtotal = sum of option price x guests.
+    const bread: PricingWorkshop = {
+        ...workshop,
+        price: 1000, // the lowest option, as the server stores it
+        priceOptions: [
+            { id: "sugar", label: "With sugar", price: 1200 },
+            { id: "nosugar", label: "Without sugar", price: 1000 },
+        ],
+    };
+    const counts = { sugar: 2, nosugar: 1 };
+
+    it("prices per option when the counts add up to the guests", () => {
+        const quote = computeQuote({
+            workshop: bread,
+            guests: 3,
+            optionCounts: counts,
+            serviceFee: 99,
+            now: NOW,
+        });
+        expect(quote.listSubtotal).toBe(3400);
+        expect(quote.optionLines.map((line) => [line.label, line.guests, line.amount])).toEqual([
+            ["With sugar", 2, 2400],
+            ["Without sugar", 1, 1000],
+        ]);
+        expect(quote.subtotal).toBe(3400);
+        expect(quote.total).toBe(3499);
+    });
+
+    it("falls back to the lowest price without valid counts (display only)", () => {
+        for (const optionCounts of [null, { sugar: 2 }, { other: 3 }]) {
+            const quote = computeQuote({
+                workshop: bread,
+                guests: 3,
+                optionCounts,
+                serviceFee: 0,
+                now: NOW,
+            });
+            expect(quote.listSubtotal).toBe(3000);
+            expect(quote.optionLines).toEqual([]);
+        }
+    });
+
+    it("ignores counts for a workshop without options", () => {
+        const quote = computeQuote({
+            workshop,
+            guests: 3,
+            optionCounts: counts,
+            serviceFee: 0,
+            now: NOW,
+        });
+        expect(quote.listSubtotal).toBe(3000);
+        expect(quote.optionLines).toEqual([]);
+    });
+
+    it("percentage Early Bird comes off the option subtotal; fixed stays per guest", () => {
+        const earlyBird = {
+            ...bread,
+            earlyBirdEnabled: true,
+            earlyBirdDaysAfterListing: 7,
+            createdAt: "2026-10-20T08:00:00Z",
+        };
+        const percent = computeQuote({
+            workshop: {
+                ...earlyBird,
+                earlyBirdDiscountType: "percentage",
+                earlyBirdDiscountValue: 15,
+            },
+            guests: 3,
+            optionCounts: counts,
+            serviceFee: 0,
+            now: NOW,
+        });
+        expect(percent.earlyBirdDiscount).toBe(510); // floor(3400 x 15 / 100)
+        expect(percent.subtotal).toBe(2890);
+
+        const fixed = computeQuote({
+            workshop: { ...earlyBird, earlyBirdDiscountType: "fixed", earlyBirdDiscountValue: 100 },
+            guests: 3,
+            optionCounts: counts,
+            serviceFee: 0,
+            now: NOW,
+        });
+        expect(fixed.earlyBirdDiscount).toBe(300);
+        expect(fixed.subtotal).toBe(3100);
+    });
+
+    it("coupons and minimum orders use the option subtotal", () => {
+        const quote = computeQuote({
+            workshop: bread,
+            guests: 3,
+            optionCounts: counts,
+            coupon: coupon({ discountValue: 10, minOrderAmount: 3200 }),
+            serviceFee: 0,
+            now: NOW,
+        });
+        expect(quote.couponRejection).toBeNull();
+        expect(quote.couponDiscount).toBe(340);
+        expect(quote.subtotal).toBe(3060);
+
+        // Without the counts the same booking reads as 3 x 1000 = 3000, under the minimum.
+        expect(
+            couponRejection(coupon({ minOrderAmount: 3200 }), ctx({ workshop: bread, guests: 3 }))
+        ).toBe("COUPON_MIN_ORDER_NOT_MET");
+        expect(
+            couponRejection(
+                coupon({ minOrderAmount: 3200 }),
+                ctx({ workshop: bread, guests: 3, optionCounts: counts })
+            )
+        ).toBeNull();
+    });
+
+    it("pickBestCoupon compares discounts on the option subtotal", () => {
+        const best = pickBestCoupon(
+            [
+                coupon({ id: "pct", code: "PCT", discountValue: 10 }),
+                coupon({ id: "flat", code: "FLAT", discountType: "fixed", discountValue: 320 }),
+            ],
+            { ...ctx({ workshop: bread, guests: 3, optionCounts: counts }) }
+        );
+        // 10% of 3400 = 340 beats a flat 320 (it would not on 3 x 1000 = 3000).
+        expect(best?.coupon.id).toBe("pct");
+        expect(best?.discount).toBe(340);
     });
 });

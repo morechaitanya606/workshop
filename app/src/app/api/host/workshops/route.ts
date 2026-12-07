@@ -14,6 +14,8 @@ import { syncWorkshopLibrary } from "@/lib/workshop-library";
 import {
     isMissingColumnError,
     isMissingApprovalStatusColumnError,
+    isMissingPriceOptionsColumnError,
+    PRICE_OPTIONS_MIGRATION_MESSAGE,
     withoutNewColumns,
     withoutApprovalStatus,
 } from "@/lib/workshop-approval-compat";
@@ -107,6 +109,12 @@ export async function POST(request: NextRequest) {
                 .from("workshops")
                 .insert(payloads.map((payload) => withoutNewColumns(payload)))
                 .select("*"));
+        }
+
+        if (error && isMissingPriceOptionsColumnError(error)) {
+            return jsonError(PRICE_OPTIONS_MIGRATION_MESSAGE, 409, {
+                code: "PRICE_OPTIONS_MIGRATION_PENDING",
+            });
         }
 
         if (error) {

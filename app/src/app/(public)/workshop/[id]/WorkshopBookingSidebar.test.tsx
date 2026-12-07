@@ -148,6 +148,88 @@ describe("WorkshopBookingSidebar", () => {
         expect(screen.queryByText(/You save/)).not.toBeInTheDocument();
         expect(document.querySelector(".line-through")).toBeNull();
     });
+
+    describe("price options", () => {
+        const priceOptions = [
+            { id: "opt_sugar", label: "With sugar", price: 1200 },
+            { id: "opt_plain", label: "Without sugar", price: 1000 },
+        ];
+        const optionWorkshop: PricingWorkshop = {
+            ...workshop,
+            price: 1000,
+            earlyBirdEnabled: false,
+            priceOptions,
+        };
+
+        function renderOptionSidebar(
+            optionCounts: Record<string, number>,
+            props: Partial<WorkshopBookingSidebarProps> = {}
+        ) {
+            const guests = Object.values(optionCounts).reduce((sum, n) => sum + n, 0);
+            const pricing = priceWorkshop({
+                workshop: optionWorkshop,
+                guests,
+                optionCounts,
+                offers: [],
+                code: null,
+                serviceFee: 0,
+                now: NOW,
+            });
+            const onStepOption = vi.fn();
+            renderSidebar({
+                workshopPrice: 1000,
+                headline: pricing.headline,
+                quote: pricing.quote,
+                guests,
+                fromPrice: true,
+                priceOptions,
+                optionCounts,
+                onStepOption,
+                user: { id: "u1" },
+                ...props,
+            });
+            return { pricing, onStepOption };
+        }
+
+        it("shows a stepper per option, a From price and a line per option", () => {
+            const { pricing, onStepOption } = renderOptionSidebar({ opt_sugar: 2, opt_plain: 1 });
+            expect(screen.getAllByTestId("price-option-row")).toHaveLength(2);
+            expect(
+                screen.queryByRole("button", { name: "One guest more" })
+            ).not.toBeInTheDocument();
+            expect(screen.getByText("From")).toBeInTheDocument();
+            const lines = screen.getAllByTestId("price-option-line");
+            expect(lines).toHaveLength(2);
+            expect(lines[0]).toHaveTextContent("2 × With sugar");
+            expect(lines[1]).toHaveTextContent("1 × Without sugar");
+            expect(pricing.quote.subtotal).toBe(3400);
+            // 3 seats chosen of 3 available: no more.
+            const more = screen.getByRole("button", { name: "One seat more: Without sugar" });
+            expect(more).toHaveAttribute("aria-disabled", "true");
+            more.click();
+            expect(onStepOption).not.toHaveBeenCalled();
+            screen.getByRole("button", { name: "One seat fewer: With sugar" }).click();
+            expect(onStepOption).toHaveBeenCalledWith("opt_sugar", -1);
+            expect(screen.getByRole("button", { name: /Reserve Spot/ })).not.toBeDisabled();
+        });
+
+        it("no seat chosen: Reserve is disabled and says why", () => {
+            renderOptionSidebar({});
+            const reserve = screen.getByRole("button", { name: /Reserve Spot/ });
+            expect(reserve).toBeDisabled();
+            expect(reserve).toHaveAttribute("title", "Choose at least one seat.");
+            expect(screen.getByText("Choose at least one seat.")).toBeInTheDocument();
+            expect(screen.queryAllByTestId("price-option-line")).toHaveLength(0);
+        });
+
+        it("a workshop without options keeps the guest stepper and no From", () => {
+            renderSidebar({ user: { id: "u1" } });
+            expect(screen.queryAllByTestId("price-option-row")).toHaveLength(0);
+            expect(screen.getByRole("button", { name: "One guest more" })).toBeInTheDocument();
+            expect(screen.queryByText("From")).not.toBeInTheDocument();
+            expect(screen.queryAllByTestId("price-option-line")).toHaveLength(0);
+        });
+    });
 });
 
 describe("WorkshopMobileBookingBar", () => {
@@ -224,6 +306,23 @@ describe("WorkshopMobileBookingBar", () => {
         unmount();
         expect(disconnect).toHaveBeenCalled();
         expect(root.getPropertyValue(BOOKING_BAR_HEIGHT_VAR)).toBe("");
+    });
+
+    it("price options: a From price, and Reserve disabled with no seat chosen", () => {
+        renderBar({
+            bookingsClosed: false,
+            seatAvailabilityLabel: "3 seats available",
+            fromPrice: true,
+            noSeatsChosen: true,
+        });
+        expect(screen.getByText("From")).toBeInTheDocument();
+        const reserve = screen.getByRole("button", { name: "Reserve Spot" });
+        expect(reserve).toBeDisabled();
+        expect(reserve).toHaveAttribute("title", "Choose at least one seat.");
+        cleanup();
+        renderBar({ bookingsClosed: false, seatAvailabilityLabel: "3 seats available" });
+        expect(screen.queryByText("From")).not.toBeInTheDocument();
+        expect(screen.getByRole("button", { name: "Reserve Spot" })).not.toBeDisabled();
     });
 
     it("renders no bar, and publishes nothing, for a past workshop", () => {

@@ -26,6 +26,7 @@ import {
     type PricingWorkshop,
     type Quote,
 } from "@/lib/pricing";
+import type { PriceOptionCounts, PriceOptionLine } from "@/lib/price-options";
 import { formatCurrency } from "@/lib/utils";
 import type { AppliedCoupon } from "./types";
 
@@ -44,6 +45,12 @@ export type BookingOfferLine = {
 export type BookingPriceLines = {
     listUnitPrice: number;
     guests: number;
+    /**
+     * One line per chosen price option ("2 x With sugar", amount) when the workshop has price
+     * options; [] otherwise (the summary then shows "price x guests"). Amounts add up to
+     * listSubtotal.
+     */
+    optionLines: PriceOptionLine[];
     listSubtotal: number;
     earlyBirdDiscount: number;
     /** When the Early Bird ends, while it applies. Render after mount. */
@@ -90,6 +97,8 @@ export type BookingPrice = BookingPriceLines & {
 export type BookingPriceInput = {
     workshop: PricingWorkshop;
     guests: number;
+    /** Guests per price option (the hold's choice), for a workshop with price options. */
+    optionCounts?: PriceOptionCounts | null;
     /** Coupon offers from GET /api/offers (no Early Bird). */
     offers: ReadonlyArray<PublicOffer>;
     applied: AppliedCoupon | null;
@@ -157,6 +166,7 @@ export function couponRejectionText(
 /** The booking's price now, exactly as checkout will quote it (see the module header). */
 export function buildBookingPrice(input: BookingPriceInput): BookingPrice {
     const { workshop, guests, now } = input;
+    const optionCounts = input.optionCounts ?? null;
     const applicableOffers = offersForWorkshop(input.offers, workshop, now);
     const autoOffers = applicableOffers.filter((offer) => offer.kind === "auto");
     const autoCoupons = autoOffers
@@ -164,7 +174,7 @@ export function buildBookingPrice(input: BookingPriceInput): BookingPrice {
         .filter((coupon): coupon is PricingCoupon => coupon !== null);
 
     const typed = input.applied ? pricingCouponFromApplied(input.applied, input.offers) : null;
-    const context = { workshop, guests, now, purpose: "order" as const };
+    const context = { workshop, guests, optionCounts, now, purpose: "order" as const };
     const typedRejection = typed ? couponRejection(typed, context) : null;
 
     const best = pickBestCoupon([...autoCoupons, typed], {
@@ -174,6 +184,7 @@ export function buildBookingPrice(input: BookingPriceInput): BookingPrice {
     const quote = computeQuote({
         workshop,
         guests,
+        optionCounts,
         coupon: best?.coupon ?? null,
         serviceFee: input.serviceFee ?? 0,
         now,
@@ -242,6 +253,7 @@ export function buildBookingPrice(input: BookingPriceInput): BookingPrice {
     return {
         listUnitPrice: quote.listUnitPrice,
         guests: quote.guests,
+        optionLines: quote.optionLines,
         listSubtotal: quote.listSubtotal,
         earlyBirdDiscount: quote.earlyBirdDiscount,
         earlyBirdEndsAt: quote.earlyBirdDiscount > 0 ? quote.earlyBirdEndsAt : null,
@@ -268,6 +280,34 @@ export function toPaise(rupees: number): number {
 
 function wholeRupees(value: unknown): number | null {
     return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+/**
+ * The server's per-option lines, or null when absent or unreadable. Lines are kept only when
+ * every one is well formed and they add up to `listSubtotal`.
+ */
+function parseOptionLines(raw: unknown, listSubtotal: number): PriceOptionLine[] | null {
+    if (!Array.isArray(raw) || raw.length === 0) return null;
+    const lines: PriceOptionLine[] = [];
+    for (const item of raw) {
+        if (!item || typeof item !== "object") return null;
+        const value = item as Record<string, unknown>;
+        const label = typeof value.label === "string" ? value.label.trim() : "";
+        const price = wholeRupees(value.price);
+        const guests = wholeRupees(value.guests);
+        const amount = wholeRupees(value.amount);
+        if (!label || price === null || guests === null || amount === null) return null;
+        if (!Number.isInteger(guests) || guests <= 0 || price * guests !== amount) return null;
+        lines.push({
+            id: typeof value.id === "string" && value.id ? value.id : label,
+            label: label.slice(0, 80),
+            price,
+            guests,
+            amount,
+        });
+    }
+    const sum = lines.reduce((total, line) => total + line.amount, 0);
+    return sum === listSubtotal ? lines : null;
 }
 
 /**
@@ -300,7 +340,9 @@ export function parseCheckoutQuote(raw: unknown): CheckoutQuote | null {
         typeof value.couponLabel === "string" && value.couponLabel.trim()
             ? value.couponLabel.trim().slice(0, 80)
             : null;
+    const optionLines = parseOptionLines(value.optionLines, listSubtotal);
     return {
+        ...(optionLines ? { optionLines } : {}),
         listSubtotal,
         earlyBirdDiscount,
         couponDiscount,
@@ -363,9 +405,20 @@ export function priceLinesFromServer(
     // The per-seat line follows the server's list price (the host may have changed it since the
     // page loaded), so "price x seats" always adds up to the list subtotal beside it.
     const serverUnitPrice = local.guests > 0 ? quote.listSubtotal / local.guests : Number.NaN;
+    // Per-option lines: the server's when it sent them; the local ones only while they still
+    // add up to the server's list subtotal (otherwise "price x seats" below is the honest line).
+    const localOptionLinesFit =
+        local.optionLines.length > 0 &&
+        local.optionLines.reduce((total, line) => total + line.amount, 0) === quote.listSubtotal;
+    const optionLines = quote.optionLines?.length
+        ? quote.optionLines
+        : localOptionLinesFit
+          ? local.optionLines
+          : [];
     return {
         listUnitPrice: Number.isInteger(serverUnitPrice) ? serverUnitPrice : local.listUnitPrice,
         guests: local.guests,
+        optionLines,
         listSubtotal: quote.listSubtotal,
         earlyBirdDiscount: quote.earlyBirdDiscount,
         earlyBirdEndsAt: quote.earlyBirdDiscount > 0 ? local.earlyBirdEndsAt : null,
