@@ -274,7 +274,6 @@ describe("WorkshopClient: bookings closed by the admin", () => {
     });
 
     it("closes the page when a seat hold is refused because the admin closed it since", async () => {
-        vi.useRealTimers();
         state.auth = { user: { id: "u1" }, session: { access_token: "tok" }, loading: false };
         state.createBookingHold = async () => {
             throw Object.assign(new Error("Bookings for this workshop are closed."), {
@@ -282,7 +281,7 @@ describe("WorkshopClient: bookings closed by the admin", () => {
                 details: { code: "BOOKINGS_CLOSED" },
             });
         };
-        renderPage({ renderedAtMs: Date.now() });
+        renderPage();
         fireEvent.click(screen.getAllByRole("button", { name: /Reserve Spot/ })[0]);
         await waitFor(() =>
             expect(screen.queryByRole("button", { name: /Reserve Spot/ })).not.toBeInTheDocument()
@@ -317,5 +316,122 @@ describe("WorkshopClient: what a visitor is shown for a workshop nobody can book
             .parentElement as HTMLElement;
         expect(within(panel).getByText("Open alternative")).toBeInTheDocument();
         expect(within(panel).queryByText("Closed alternative")).not.toBeInTheDocument();
+    });
+});
+
+describe("WorkshopClient: price options (e.g. with or without sugar)", () => {
+    const priceOptions = [
+        { id: "opt_sugar", label: "With sugar", price: 1200 },
+        { id: "opt_plain", label: "Without sugar", price: 1000 },
+    ];
+    const optionWorkshop: Partial<Workshop> = {
+        price: 1000,
+        earlyBirdEnabled: false,
+        priceOptions,
+    };
+
+    function signInAndCaptureBooking() {
+        state.auth = { user: { id: "u1" }, session: { access_token: "tok" }, loading: false };
+        const hold = vi.fn(async (..._args: unknown[]) => ({
+            hold: { id: "h1", expires_at: "2099-01-01T00:00:00.000Z" },
+        }));
+        const push = vi.fn();
+        state.createBookingHold = hold;
+        state.router = { push, prefetch: () => undefined };
+        return { hold, push };
+    }
+
+    afterEach(() => {
+        state.createBookingHold = async () => ({});
+        state.router = { push: () => undefined, prefetch: () => undefined };
+    });
+
+    it("replaces the guest stepper with a stepper per option and shows a From price", () => {
+        renderPage({ workshop: optionWorkshop });
+        // Phone layout and sidebar each render the options.
+        expect(screen.getAllByTestId("price-option-row")).toHaveLength(4);
+        expect(screen.getAllByText("With sugar").length).toBeGreaterThan(0);
+        expect(screen.getAllByText("Without sugar").length).toBeGreaterThan(0);
+        expect(screen.queryByRole("button", { name: "One guest more" })).not.toBeInTheDocument();
+        expect(screen.getAllByText("From").length).toBeGreaterThan(0);
+        // Starts with the usual two seats, on the first option.
+        expect(screen.getAllByTestId("price-option-line")[0]).toHaveTextContent("2 × With sugar");
+    });
+
+    it("holds the seats per option and passes them to the booking page", async () => {
+        const { hold, push } = signInAndCaptureBooking();
+        renderPage({ workshop: optionWorkshop });
+        fireEvent.click(screen.getAllByRole("button", { name: "One seat more: Without sugar" })[0]);
+        await waitFor(() =>
+            expect(screen.getAllByTestId("price-option-line")[1]).toHaveTextContent(
+                "1 × Without sugar"
+            )
+        );
+        fireEvent.click(screen.getAllByRole("button", { name: /Reserve Spot/ })[0]);
+        await waitFor(() => expect(push).toHaveBeenCalled());
+        expect(hold).toHaveBeenCalledWith("tok", {
+            workshopId: baseWorkshop.id,
+            guests: 3,
+            priceOptionCounts: { opt_sugar: 2, opt_plain: 1 },
+        });
+        const url = new URL(String(push.mock.calls[0][0]), "http://localhost");
+        expect(url.pathname).toBe("/booking");
+        expect(url.searchParams.get("guests")).toBe("3");
+        expect(url.searchParams.get("options")).toBe("opt_sugar:2,opt_plain:1");
+        expect(url.searchParams.get("hold")).toBe("h1");
+    });
+
+    it("cannot book with no seat chosen", async () => {
+        const { hold } = signInAndCaptureBooking();
+        renderPage({ workshop: optionWorkshop });
+        // Query the button afresh each time: the page may re-render under the test.
+        const fewer = () =>
+            screen.getAllByRole("button", { name: "One seat fewer: With sugar" })[0];
+        fireEvent.click(fewer());
+        await waitFor(() =>
+            expect(screen.getAllByTestId("price-option-line")[0]).toHaveTextContent(
+                "1 × With sugar"
+            )
+        );
+        fireEvent.click(fewer());
+        await waitFor(() =>
+            expect(screen.getAllByText("Choose at least one seat.").length).toBeGreaterThan(0)
+        );
+        expect(screen.queryAllByTestId("price-option-line")).toHaveLength(0);
+        const reserveButtons = screen.getAllByRole("button", { name: /Reserve Spot/ });
+        for (const reserve of reserveButtons) {
+            expect(reserve).toBeDisabled();
+        }
+        fireEvent.click(reserveButtons[0]);
+        expect(hold).not.toHaveBeenCalled();
+    });
+
+    it("shows a clear message when the hold refuses the option mix", async () => {
+        signInAndCaptureBooking();
+        state.createBookingHold = async () => {
+            throw Object.assign(new Error("Unknown option"), {
+                status: 409,
+                details: { code: "PRICE_OPTION_UNKNOWN" },
+            });
+        };
+        renderPage({ workshop: optionWorkshop });
+        fireEvent.click(screen.getAllByRole("button", { name: /Reserve Spot/ })[0]);
+        await waitFor(() =>
+            expect(
+                screen.getAllByText(/Please reload the page and choose again/).length
+            ).toBeGreaterThan(0)
+        );
+    });
+
+    it("a workshop without options books exactly as before", async () => {
+        const { hold, push } = signInAndCaptureBooking();
+        renderPage();
+        expect(screen.queryAllByTestId("price-option-row")).toHaveLength(0);
+        expect(screen.queryByText("From")).not.toBeInTheDocument();
+        fireEvent.click(screen.getAllByRole("button", { name: /Reserve Spot/ })[0]);
+        await waitFor(() => expect(push).toHaveBeenCalled());
+        expect(hold).toHaveBeenCalledWith("tok", { workshopId: baseWorkshop.id, guests: 2 });
+        const url = new URL(String(push.mock.calls[0][0]), "http://localhost");
+        expect(url.searchParams.has("options")).toBe(false);
     });
 });

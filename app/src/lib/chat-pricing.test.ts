@@ -62,6 +62,20 @@ describe("workshopPriceText", () => {
         expect(workshopPriceText(workshop, { now: NOW })).toBe("₹2,000 per person");
     });
 
+    it("names every price option, starting from the lowest", () => {
+        const bread: Workshop = {
+            ...workshop,
+            price: 1000,
+            priceOptions: [
+                { id: "sugar", label: "With sugar", price: 1200 },
+                { id: "nosugar", label: "Without sugar", price: 1000 },
+            ],
+        };
+        expect(workshopPriceText(bread, { now: NOW })).toBe(
+            "from ₹1,000 per person (each guest picks one: With sugar ₹1,200, Without sugar ₹1,000)"
+        );
+    });
+
     it("states an offer price with its end and the regular price, so it stays true later", () => {
         const text = workshopPriceText(earlyBird, { now: NOW });
         expect(text).toMatch(/^₹1,800 per person until .*2026, 5:30 am \(.+; regular ₹2,000\)$/);

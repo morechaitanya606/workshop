@@ -117,6 +117,35 @@ describe("checkWorkshopCode", () => {
         });
     });
 
+    it("sends the seats per price option, and remembers the mix it was checked for", async () => {
+        fetchMock.mockResolvedValue(accepted("c-1", "fixed", 300));
+        const result = await checkWorkshopCode({
+            ...input,
+            guests: 3,
+            subtotal: 3400,
+            priceOptionCounts: { opt_sugar: 2, opt_plain: 1 },
+        });
+        expect(result).toMatchObject({
+            ok: true,
+            code: { guests: 3, optionKey: "opt_sugar:2,opt_plain:1" },
+        });
+        const [, init] = fetchMock.mock.calls[0];
+        expect(JSON.parse(init.body)).toEqual({
+            code: "SAVE300",
+            workshopId: "w1",
+            subtotal: 3400,
+            guests: 3,
+            priceOptionCounts: { opt_sugar: 2, opt_plain: 1 },
+        });
+    });
+
+    it("sends no option counts for a workshop without options", async () => {
+        fetchMock.mockResolvedValue(accepted("c-1", "fixed", 300));
+        await checkWorkshopCode({ ...input, priceOptionCounts: {} });
+        const [, init] = fetchMock.mock.calls[0];
+        expect(JSON.parse(init.body)).not.toHaveProperty("priceOptionCounts");
+    });
+
     it("does not trust an answer that is not a complete coupon", async () => {
         fetchMock.mockResolvedValue(reply(200, { valid: true, type: "fixed", discount: 300 }));
         await expect(checkWorkshopCode(input)).resolves.toMatchObject({

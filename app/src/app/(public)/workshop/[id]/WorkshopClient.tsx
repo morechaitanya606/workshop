@@ -46,6 +46,16 @@ import { runWhenPageIdle } from "@/lib/run-when-page-idle";
 import { useModalA11y } from "@/lib/use-modal-a11y";
 import { computeQuote, parseServiceFee } from "@/lib/pricing";
 import {
+    cleanPriceOptionCounts,
+    defaultPriceOptionCounts,
+    encodePriceOptionCounts,
+    hasPriceOptions,
+    minPriceOptionPrice,
+    priceOptionsVary,
+    sumPriceOptionCounts,
+    type PriceOptionCounts,
+} from "@/lib/price-options";
+import {
     BOOKINGS_CLOSED_CODE,
     BOOKINGS_CLOSED_LABEL,
     BOOKINGS_CLOSED_MESSAGE,
@@ -72,6 +82,13 @@ import WorkshopBookingSidebar, { WorkshopHeadlinePrice } from "./WorkshopBooking
 import WorkshopPastEventSidebar from "./WorkshopPastEventSidebar";
 import WorkshopMobileBookingBar from "./WorkshopMobileBookingBar";
 import WorkshopGuestStepper, { MAX_GUESTS_PER_BOOKING } from "./WorkshopGuestStepper";
+import WorkshopPriceOptionStepper, { NO_SEATS_CHOSEN_MESSAGE } from "./WorkshopPriceOptionStepper";
+import {
+    maxSelectableSeats,
+    priceOptionErrorMessage,
+    resizePriceOptionCounts,
+    stepPriceOptionCount,
+} from "./price-option-seats";
 import WorkshopOffers from "./WorkshopOffers";
 import WorkshopPriceBreakdown from "./WorkshopPriceBreakdown";
 import { takeCouponFromUrl, useWorkshopCode } from "./use-workshop-code";
@@ -166,6 +183,14 @@ function isBookingsClosedError(error: unknown) {
     );
 }
 
+/** The message for a 409 PRICE_OPTION_* answer from the hold route, or null. */
+function priceOptionErrorFrom(error: unknown): string | null {
+    if (!isApiClientError(error) || error.status !== 409) return null;
+    const details = error.details;
+    if (typeof details !== "object" || details === null) return null;
+    return priceOptionErrorMessage((details as Record<string, unknown>).code);
+}
+
 /** Joins place names with ", ", skipping one the earlier parts already name ("Pune" twice). */
 function joinPlace(parts: (string | null | undefined)[]) {
     const kept: string[] = [];
@@ -252,7 +277,35 @@ export default function WorkshopClient({
 
     // Two is the usual booking, but never more than the seats left: otherwise the server-rendered
     // page quotes a booking nobody can make until the clamp below runs after hydration.
-    const [guests, setGuests] = useState(() => (workshop.seatsRemaining >= 2 ? 2 : 1));
+    const initialGuests = workshop.seatsRemaining >= 2 ? 2 : 1;
+    // Price options ("With sugar" / "Without sugar"): each guest picks one, so the guest count
+    // is the sum of the seats per option. Without options, one plain guest count as before.
+    const priceOptions = useMemo(() => workshop.priceOptions ?? [], [workshop.priceOptions]);
+    const hasOptions = hasPriceOptions(priceOptions);
+    const [plainGuests, setPlainGuests] = useState(initialGuests);
+    const [optionCounts, setOptionCounts] = useState<PriceOptionCounts>(() =>
+        defaultPriceOptionCounts(workshop.priceOptions ?? [], initialGuests)
+    );
+    const guests = hasOptions ? sumPriceOptionCounts(optionCounts) : plainGuests;
+    // One setter for both: with options a new total takes seats from the last option that has
+    // some, or adds them to the first chosen one (price-option-seats.ts).
+    const setGuests = useCallback(
+        (next: number | ((current: number) => number)) => {
+            if (!hasOptions) {
+                setPlainGuests(next);
+                return;
+            }
+            setOptionCounts((current) => {
+                const total = sumPriceOptionCounts(current);
+                const target = typeof next === "function" ? next(total) : next;
+                const resized = resizePriceOptionCounts(priceOptions, current, target);
+                return encodePriceOptionCounts(resized) === encodePriceOptionCounts(current)
+                    ? current
+                    : resized;
+            });
+        },
+        [hasOptions, priceOptions]
+    );
     const [activeImage, setActiveImage] = useState(0);
     const [isSaved, setIsSaved] = useState(false);
     const [isMounted, setIsMounted] = useState(false);
@@ -310,6 +363,29 @@ export default function WorkshopClient({
     const isSoldOut = !bookingsClosed && availableSeatCount <= 0;
     // Guests, price lines, offers and a discounted price only while a booking can actually start.
     const canBookNow = !bookingsClosed && !isBookingClosed && !isSoldOut;
+    const stepOption = useCallback(
+        (optionId: string, delta: 1 | -1) => {
+            setOptionCounts((current) =>
+                stepPriceOptionCount(
+                    priceOptions,
+                    current,
+                    optionId,
+                    delta,
+                    maxSelectableSeats(availableSeatCount)
+                )
+            );
+        },
+        [availableSeatCount, priceOptions]
+    );
+    // With price options every seat can be stepped down to 0: then there is nothing to book.
+    const noSeatsChosen = hasOptions && guests <= 0;
+    const holdOptionCounts = useMemo(
+        () => (hasOptions ? cleanPriceOptionCounts(priceOptions, optionCounts) : null),
+        [hasOptions, optionCounts, priceOptions]
+    );
+    // Several options at different prices: the headline is the lowest one, marked "From".
+    const fromPrice = priceOptionsVary(priceOptions);
+    const displayPrice = minPriceOptionPrice(priceOptions) ?? workshop.price;
 
     // The price, exactly as checkout computes it (workshop-pricing.ts -> pricing.ts): the
     // workshop's own Early Bird, at most one offer, the service fee. Priced at the server's
@@ -319,6 +395,7 @@ export default function WorkshopClient({
     const subtotalAfterEarlyBird = computeQuote({
         workshop: pricingWorkshop,
         guests,
+        optionCounts: holdOptionCounts,
         coupon: null,
         serviceFee,
         now: pricingNow,
@@ -331,6 +408,7 @@ export default function WorkshopClient({
         isSignedIn: Boolean(user),
         guests,
         subtotal: subtotalAfterEarlyBird,
+        priceOptionCounts: holdOptionCounts,
         offers,
     });
     const pricing = useMemo(
@@ -338,6 +416,7 @@ export default function WorkshopClient({
             priceWorkshop({
                 workshop: pricingWorkshop,
                 guests,
+                optionCounts: holdOptionCounts,
                 offers,
                 code: workshopCode.applied,
                 serviceFee,
@@ -347,6 +426,7 @@ export default function WorkshopClient({
         [
             pricingWorkshop,
             guests,
+            holdOptionCounts,
             offers,
             workshopCode.applied,
             serviceFee,
@@ -473,6 +553,13 @@ export default function WorkshopClient({
             : null;
 
     // "Key details": only what this row states, so it stays true for every kind of workshop.
+    // With price options: "From ₹1,000 per person ... Options: With sugar ₹1,200 · Without sugar ₹1,000".
+    const priceLabelPrefix = fromPrice ? "From " : "";
+    const priceOptionsText = hasOptions
+        ? `. Options: ${priceOptions
+              .map((option) => `${option.label} ${formatCurrency(option.price)}`)
+              .join(" \u00b7 ")}`
+        : "";
     const keyDetails: { label: string; value: ReactNode }[] = [
         {
             label: "When",
@@ -482,17 +569,22 @@ export default function WorkshopClient({
         },
         { label: "Where", value: keyDetailsPlace },
         // A price of 0 is a missing price, not a free workshop.
-        ...(workshop.price > 0
+        ...(displayPrice > 0
             ? [
                   {
                       label: "Price",
-                      value: bookingsClosed
-                          ? `${formatCurrency(workshop.price)} per person, incl. GST. ${BOOKINGS_CLOSED_NOTE}`
-                          : perPersonOffer
-                            ? `${formatCurrency(perPersonOffer.offerPrice)} per person, incl. GST (${perPersonOffer.label}; regular ${formatCurrency(perPersonOffer.listPrice)})`
-                            : `${formatCurrency(workshop.price)} per person, incl. GST${
-                                  headline ? ` (${headline.label}: ${headline.discountText})` : ""
-                              }`,
+                      value:
+                          priceLabelPrefix +
+                          (bookingsClosed
+                              ? `${formatCurrency(displayPrice)} per person, incl. GST. ${BOOKINGS_CLOSED_NOTE}`
+                              : perPersonOffer
+                                ? `${formatCurrency(perPersonOffer.offerPrice)} per person, incl. GST (${perPersonOffer.label}; regular ${formatCurrency(perPersonOffer.listPrice)})`
+                                : `${formatCurrency(displayPrice)} per person, incl. GST${
+                                      headline
+                                          ? ` (${headline.label}: ${headline.discountText})`
+                                          : ""
+                                  }`) +
+                          priceOptionsText,
                   },
               ]
             : []),
@@ -637,7 +729,7 @@ export default function WorkshopClient({
                 Math.max(1, Math.min(availableSeatCount, MAX_GUESTS_PER_BOOKING))
             )
         );
-    }, [availableSeatCount, isSoldOut]);
+    }, [availableSeatCount, isSoldOut, setGuests]);
 
     // The video dialog is rendered by WorkshopGallery. Resolve it through the wrapper ref
     // (scoped to the gallery) instead of a document-wide attribute selector, which matched
@@ -738,11 +830,16 @@ export default function WorkshopClient({
             toast.error("Session expired", message);
             return;
         }
+        if (noSeatsChosen) {
+            setHoldError(NO_SEATS_CHOSEN_MESSAGE);
+            return;
+        }
         setBookingLoading(true);
         try {
             const result = await createBookingHold(accessToken, {
                 workshopId: workshop.id,
                 guests,
+                ...(holdOptionCounts ? { priceOptionCounts: holdOptionCounts } : {}),
             });
 
             const holdId = result?.hold?.id;
@@ -767,6 +864,11 @@ export default function WorkshopClient({
                 guests: String(guests),
                 hold: holdId,
             });
+            // The seats per price option ("id:2,id2:1"); the hold itself stores the same.
+            const encodedOptions = encodePriceOptionCounts(holdOptionCounts);
+            if (encodedOptions) {
+                bookingParams.set("options", encodedOptions);
+            }
             if (codeForCheckout) {
                 bookingParams.set("coupon", codeForCheckout);
             }
@@ -780,6 +882,12 @@ export default function WorkshopClient({
                 setClosedSinceRender(true);
                 setHoldError(BOOKINGS_CLOSED_MESSAGE);
                 toast.info(BOOKINGS_CLOSED_LABEL, BOOKINGS_CLOSED_MESSAGE);
+                return;
+            }
+            const optionMessage = priceOptionErrorFrom(error);
+            if (optionMessage) {
+                setHoldError(optionMessage);
+                toast.error("Could not reserve seats", optionMessage);
                 return;
             }
             const nextAvailableSeatCount = extractAvailableSeatsFromBookingError(error);
@@ -1062,9 +1170,10 @@ export default function WorkshopClient({
                                         </p>
                                         <div className="mt-1">
                                             <WorkshopHeadlinePrice
-                                                workshopPrice={workshop.price}
+                                                workshopPrice={displayPrice}
                                                 headline={bookingsClosed ? null : headline}
                                                 size="md"
+                                                fromPrice={fromPrice}
                                             />
                                         </div>
                                         <p className="mt-1 text-[11px] font-inter text-dark-muted">
@@ -1117,19 +1226,31 @@ export default function WorkshopClient({
                                     // Phones: the guests, the price as checkout charges it and
                                     // the offers (the sidebar holds them from 900px up).
                                     <div className="mt-4 space-y-4 rounded-2xl border border-clay/40 bg-white/95 px-4 py-4 shadow-soft min-[900px]:hidden">
-                                        <WorkshopGuestStepper
-                                            guests={guests}
-                                            setGuests={setGuests}
-                                            availableSeatCount={availableSeatCount}
-                                            idPrefix="mobile"
-                                        />
-                                        <WorkshopPriceBreakdown
-                                            quote={quote}
-                                            earlyBirdLabel={earlyBirdOffer?.label ?? null}
-                                            couponLabel={pricing.couponLabel}
-                                            codeInPrice={pricing.codeInPrice}
-                                            onRemoveCode={workshopCode.remove}
-                                        />
+                                        {hasOptions ? (
+                                            <WorkshopPriceOptionStepper
+                                                options={priceOptions}
+                                                counts={optionCounts}
+                                                onStep={stepOption}
+                                                availableSeatCount={availableSeatCount}
+                                                idPrefix="mobile"
+                                            />
+                                        ) : (
+                                            <WorkshopGuestStepper
+                                                guests={guests}
+                                                setGuests={setGuests}
+                                                availableSeatCount={availableSeatCount}
+                                                idPrefix="mobile"
+                                            />
+                                        )}
+                                        {!noSeatsChosen && (
+                                            <WorkshopPriceBreakdown
+                                                quote={quote}
+                                                earlyBirdLabel={earlyBirdOffer?.label ?? null}
+                                                couponLabel={pricing.couponLabel}
+                                                codeInPrice={pricing.codeInPrice}
+                                                onRemoveCode={workshopCode.remove}
+                                            />
+                                        )}
                                         <div className="border-t border-dashed border-clay/50 pt-4">
                                             {renderOffersPanel("mobile")}
                                         </div>
@@ -1170,7 +1291,12 @@ export default function WorkshopClient({
                                             <button
                                                 type="button"
                                                 onClick={handleBooking}
-                                                disabled={bookingLoading}
+                                                disabled={bookingLoading || noSeatsChosen}
+                                                title={
+                                                    noSeatsChosen
+                                                        ? NO_SEATS_CHOSEN_MESSAGE
+                                                        : undefined
+                                                }
                                                 className="btn-primary w-full !py-3.5 text-sm disabled:opacity-60"
                                             >
                                                 {bookingLoading ? "Reserving..." : "Reserve Spot"}
@@ -1532,8 +1658,12 @@ export default function WorkshopClient({
                                 />
                             ) : (
                                 <WorkshopBookingSidebar
-                                    workshopPrice={workshop.price}
+                                    workshopPrice={displayPrice}
                                     headline={headline}
+                                    fromPrice={fromPrice}
+                                    priceOptions={priceOptions}
+                                    optionCounts={optionCounts}
+                                    onStepOption={stepOption}
                                     workshopDate={workshop.date}
                                     formattedWorkshopTime={formattedWorkshopTime}
                                     workshopLocation={venueOrArea}
@@ -1726,8 +1856,10 @@ export default function WorkshopClient({
                 isBookingClosed={isBookingClosed}
                 bookingsClosed={bookingsClosed}
                 isSoldOut={isSoldOut}
-                workshopPrice={workshop.price}
+                workshopPrice={displayPrice}
                 headline={headline}
+                fromPrice={fromPrice}
+                noSeatsChosen={canBookNow && noSeatsChosen}
                 workshopDate={workshop.date}
                 formattedWorkshopTime={formattedWorkshopTime}
                 seatAvailabilityLabel={seatAvailabilityLabel}

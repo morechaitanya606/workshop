@@ -10,9 +10,11 @@ import { BOOKING_CUTOFF_HOURS } from "@/lib/booking-time";
 import { slideInRight, standardTransition } from "@/lib/motion-presets";
 import type { CardOffer } from "@/lib/offers";
 import type { Quote } from "@/lib/pricing";
+import type { PriceOption, PriceOptionCounts } from "@/lib/price-options";
 import { BOOKINGS_CLOSED_LABEL } from "@/lib/workshop-availability";
 import WorkshopGuestStepper from "./WorkshopGuestStepper";
 import WorkshopPriceBreakdown from "./WorkshopPriceBreakdown";
+import WorkshopPriceOptionStepper, { NO_SEATS_CHOSEN_MESSAGE } from "./WorkshopPriceOptionStepper";
 import { BOOKINGS_CLOSED_NOTE } from "./workshop-pricing";
 
 export interface WorkshopBookingSidebarProps {
@@ -25,6 +27,15 @@ export interface WorkshopBookingSidebarProps {
     maxSeats: number;
     guests: number;
     setGuests: (fn: number | ((n: number) => number)) => void;
+    /**
+     * Price options ("With sugar" / "Without sugar"): when there are some, one stepper per
+     * option replaces the guest stepper and `guests` is the sum of `optionCounts`.
+     */
+    priceOptions?: ReadonlyArray<PriceOption>;
+    optionCounts?: PriceOptionCounts;
+    onStepOption?: (optionId: string, delta: 1 | -1) => void;
+    /** The headline price is the lowest of several option prices: it reads "From". */
+    fromPrice?: boolean;
     availableSeatCount: number;
     seatAvailabilityLabel: string;
     isSoldOut: boolean;
@@ -53,10 +64,13 @@ export function WorkshopHeadlinePrice({
     workshopPrice,
     headline,
     size = "lg",
+    fromPrice = false,
 }: {
     workshopPrice: number;
     headline: CardOffer | null;
     size?: "lg" | "md";
+    /** Several price options at different prices: the price shown is the lowest ("From"). */
+    fromPrice?: boolean;
 }) {
     const priceClass =
         size === "lg"
@@ -80,6 +94,9 @@ export function WorkshopHeadlinePrice({
                 </div>
             )}
             <div className="flex flex-wrap items-baseline gap-x-1">
+                {fromPrice && (
+                    <span className="text-sm font-inter font-semibold text-dark-muted">From</span>
+                )}
                 <span className={priceClass}>
                     {formatCurrency(struck ? struck.offerPrice : workshopPrice)}
                 </span>
@@ -102,6 +119,10 @@ export default function WorkshopBookingSidebar({
     maxSeats,
     guests,
     setGuests,
+    priceOptions,
+    optionCounts,
+    onStepOption,
+    fromPrice = false,
     availableSeatCount,
     seatAvailabilityLabel,
     isSoldOut,
@@ -123,6 +144,9 @@ export default function WorkshopBookingSidebar({
     const prefersReducedMotion = usePrefersReducedMotion();
     // Guests, price lines and offers only while a booking can actually start.
     const canBook = !bookingsClosed && !isBookingClosed && !isSoldOut;
+    const hasOptions = Boolean(priceOptions && priceOptions.length > 0 && onStepOption);
+    // With price options every seat can be stepped down to 0: nothing to book then.
+    const noSeatsChosen = hasOptions && guests <= 0;
 
     return (
         <motion.div
@@ -142,6 +166,7 @@ export default function WorkshopBookingSidebar({
                     <WorkshopHeadlinePrice
                         workshopPrice={workshopPrice}
                         headline={bookingsClosed ? null : headline}
+                        fromPrice={fromPrice}
                     />
                     <p className="mt-0.5 text-[11px] font-inter text-dark-muted">
                         Inclusive of GST
@@ -201,12 +226,22 @@ export default function WorkshopBookingSidebar({
 
             {canBook && (
                 <div className="mb-6">
-                    <WorkshopGuestStepper
-                        guests={guests}
-                        setGuests={setGuests}
-                        availableSeatCount={availableSeatCount}
-                        idPrefix="sidebar"
-                    />
+                    {hasOptions && onStepOption ? (
+                        <WorkshopPriceOptionStepper
+                            options={priceOptions ?? []}
+                            counts={optionCounts ?? {}}
+                            onStep={onStepOption}
+                            availableSeatCount={availableSeatCount}
+                            idPrefix="sidebar"
+                        />
+                    ) : (
+                        <WorkshopGuestStepper
+                            guests={guests}
+                            setGuests={setGuests}
+                            availableSeatCount={availableSeatCount}
+                            idPrefix="sidebar"
+                        />
+                    )}
                     {maxSeats >= 6 && (
                         <p className="mt-2 text-xs font-inter text-dark-muted bg-emerald-50 border border-emerald-100 rounded-lg px-3 py-2">
                             🎉 Great for groups! Bring 3+ friends for a memorable weekend.
@@ -215,7 +250,7 @@ export default function WorkshopBookingSidebar({
                 </div>
             )}
 
-            {canBook && (
+            {canBook && !noSeatsChosen && (
                 <div className="mb-6 border-t border-dashed border-clay/50 pt-4">
                     <WorkshopPriceBreakdown
                         quote={quote}
@@ -250,7 +285,8 @@ export default function WorkshopBookingSidebar({
             ) : user ? (
                 <button
                     onClick={onBooking}
-                    disabled={bookingLoading}
+                    disabled={bookingLoading || noSeatsChosen}
+                    title={noSeatsChosen ? NO_SEATS_CHOSEN_MESSAGE : undefined}
                     className="btn-primary w-full text-center !py-4 text-base disabled:opacity-60 disabled:cursor-not-allowed"
                 >
                     {bookingLoading ? (

@@ -17,6 +17,68 @@ import {
     normalizeSessionTime,
     validateSessionList,
 } from "@/lib/workshop-sessions";
+import {
+    MAX_PRICE_OPTIONS,
+    MIN_PRICE_OPTIONS,
+    PRICE_OPTION_ID_PATTERN,
+    PRICE_OPTION_LABEL_MAX,
+    PRICE_OPTION_MAX_PRICE,
+} from "@/lib/price-options";
+
+/**
+ * Price options ("With sugar" 1200 / "Without sugar" 1000): none, or 2 to MAX_PRICE_OPTIONS,
+ * each with its own label and per-guest price. Ids are optional on input (new rows get one on
+ * save); existing ids are kept so held seats keep pointing at the same option.
+ */
+export const priceOptionsSchema = z
+    .array(
+        z.object({
+            id: z.string().trim().regex(PRICE_OPTION_ID_PATTERN, "Invalid option id.").optional(),
+            label: z.string().trim().min(1, "Give each option a name.").max(PRICE_OPTION_LABEL_MAX),
+            price: z.coerce
+                .number()
+                .int("Option prices must be whole rupees.")
+                .positive("Option prices must be above zero.")
+                .max(PRICE_OPTION_MAX_PRICE),
+        })
+    )
+    .max(MAX_PRICE_OPTIONS, `At most ${MAX_PRICE_OPTIONS} price options.`)
+    .superRefine((options, ctx) => {
+        if (options.length > 0 && options.length < MIN_PRICE_OPTIONS) {
+            ctx.addIssue({
+                code: "custom",
+                message: `Add at least ${MIN_PRICE_OPTIONS} price options, or turn options off.`,
+            });
+        }
+        const labels = new Set<string>();
+        const ids = new Set<string>();
+        options.forEach((option, index) => {
+            const key = option.label.trim().toLowerCase();
+            if (labels.has(key)) {
+                ctx.addIssue({
+                    code: "custom",
+                    message: "Each price option needs a different name.",
+                    path: [index, "label"],
+                });
+            }
+            labels.add(key);
+            if (option.id) {
+                if (ids.has(option.id)) {
+                    ctx.addIssue({
+                        code: "custom",
+                        message: "Duplicate option id.",
+                        path: [index, "id"],
+                    });
+                }
+                ids.add(option.id);
+            }
+        });
+    });
+
+/** Guests per price option id, as the workshop page sends it with a seat hold. */
+export const priceOptionCountsSchema = z
+    .record(z.string().regex(PRICE_OPTION_ID_PATTERN), z.number().int().min(0).max(20))
+    .refine((counts) => Object.keys(counts).length <= MAX_PRICE_OPTIONS, "Too many options.");
 
 const urlOrEmpty = z
     .string()
@@ -139,6 +201,8 @@ const workshopCreateBaseSchema = z.object({
     earlyBirdDiscountType: z.enum(["percentage", "fixed"]).optional().default("percentage"),
     earlyBirdDiscountValue: z.coerce.number().int().min(0).max(100000).optional().default(0),
     earlyBirdDaysAfterListing: z.coerce.number().int().min(0).max(365).optional().default(0),
+    // With options, `price` is replaced on save by the lowest option price.
+    priceOptions: priceOptionsSchema.optional().default([]),
 });
 
 /**
@@ -265,6 +329,8 @@ export const workshopUpdateSchema = z
         earlyBirdDiscountType: z.enum(["percentage", "fixed"]).optional(),
         earlyBirdDiscountValue: z.coerce.number().int().min(0).max(100000).optional(),
         earlyBirdDaysAfterListing: z.coerce.number().int().min(0).max(365).optional(),
+        // [] removes the options; absent leaves them as they are.
+        priceOptions: priceOptionsSchema.optional(),
     })
     .superRefine((value, ctx) => {
         for (const issue of getEarlyBirdIssues(value)) {
@@ -280,6 +346,8 @@ export type WorkshopUpdateInput = z.infer<typeof workshopUpdateSchema>;
 export const bookingHoldSchema = z.object({
     workshopId: z.string().trim().min(1).max(120),
     guests: z.coerce.number().int().min(1).max(20),
+    // Required by the route when the workshop has price options; must add up to `guests`.
+    priceOptionCounts: priceOptionCountsSchema.optional(),
 });
 
 export type BookingHoldInput = z.infer<typeof bookingHoldSchema>;

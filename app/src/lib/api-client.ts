@@ -1,3 +1,4 @@
+import type { PriceOption, PriceOptionCounts, PriceOptionLine } from "@/lib/price-options";
 import type { Workshop } from "@/lib/data";
 import type { SpecialPageSettings } from "@/lib/special-page";
 import type { HostProfile } from "@/lib/workshop-library";
@@ -429,7 +430,11 @@ export type BookingHoldResponse = {
             city: string;
             cover_image: string;
         };
+        /** Guests per price option id; null when the workshop has no options. */
+        price_option_counts?: PriceOptionCounts | null;
     };
+    /** The workshop's price options when the hold was made ([] for a plain price). */
+    priceOptions?: PriceOption[];
     holdDurationMinutes: number;
 };
 
@@ -438,6 +443,11 @@ export function createBookingHold(
     payload: {
         workshopId: string;
         guests: number;
+        /**
+         * Required when the workshop has price options: guests per option id, adding up to
+         * `guests`. Otherwise the hold route answers 409 PRICE_OPTION_REQUIRED.
+         */
+        priceOptionCounts?: PriceOptionCounts;
     }
 ) {
     return apiRequest<BookingHoldResponse>("/api/bookings/hold", {
@@ -572,6 +582,8 @@ export function submitWorkshopFeedback(
  * charges: the booking page shows it as the truth.
  */
 export type CheckoutQuote = {
+    /** Per price option (label, price, guests, amount) when priced per option, else []. */
+    optionLines?: PriceOptionLine[];
     listSubtotal: number;
     earlyBirdDiscount: number;
     couponDiscount: number;
@@ -1800,6 +1812,8 @@ export type WorkshopAttendee = {
     attended: boolean;
     status?: string;
     created_at?: string;
+    /** Price options bought ("2 x With sugar"); absent for a plain-price booking. */
+    price_options?: PriceOptionLine[];
 };
 
 export type WorkshopAttendeesResponse = {

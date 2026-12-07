@@ -52,6 +52,7 @@ export default function BookingReview({
     total,
     priceChange,
     notice,
+    optionSummary,
 }: {
     guests: number;
     formData: BookingFormData;
@@ -70,6 +71,8 @@ export default function BookingReview({
     priceChange: PriceChange | null;
     /** A non-error note about the price (a coupon code that was removed). */
     notice: string | null;
+    /** The price options held ("2 × With sugar, 1 × Without sugar"); absent without options. */
+    optionSummary?: string;
 }) {
     const fullName = `${formData.firstName} ${formData.lastName}`.trim();
     const shownChairs = Math.min(guests, 8);
@@ -116,9 +119,16 @@ export default function BookingReview({
                             </span>
                         )}
                     </div>
-                    <p className="text-sm font-inter font-semibold text-dark">
-                        {guests} {guests === 1 ? "seat" : "seats"} reserved
-                    </p>
+                    <div className="min-w-0">
+                        <p className="text-sm font-inter font-semibold text-dark">
+                            {guests} {guests === 1 ? "seat" : "seats"} reserved
+                        </p>
+                        {optionSummary && (
+                            <p className="break-words text-sm font-inter text-dark-secondary">
+                                {optionSummary}
+                            </p>
+                        )}
+                    </div>
                 </div>
             </ReviewRow>
 

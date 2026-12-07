@@ -17,6 +17,7 @@ import {
 } from "@/lib/razorpay-server";
 import { sendPaymentNotification } from "@/lib/payment-notifications";
 import { callUntypedRpc } from "@/lib/payments-rpc";
+import { readBookingPriceOptions } from "@/lib/price-options";
 import type { SupabaseServerClient } from "@/lib/supabase-server";
 
 const WEBHOOK_IDEMPOTENCY_SCOPE = "razorpay-webhook";
@@ -84,6 +85,11 @@ type BookingNotificationRow = {
      * is sent with every notification as it was before.
      */
     workshop_price: number | null;
+    /**
+     * For a booking with price options: the sum of price x guests over its snapshot
+     * (bookings.price_options). The payout fallback uses it instead of price x seats.
+     */
+    options_list_subtotal?: number | null;
 };
 
 const HOST_PLATFORM_FEE_PERCENT = 0.1;
@@ -164,6 +170,11 @@ function hostGrossFor(booking: BookingNotificationRow, snapshot: OrderQuoteSnaps
         (!snapshot.workshopId || snapshot.workshopId === booking.workshop_id)
     ) {
         listSubtotal = snapshot.listSubtotal;
+    } else if (
+        booking.options_list_subtotal !== null &&
+        booking.options_list_subtotal !== undefined
+    ) {
+        listSubtotal = booking.options_list_subtotal;
     } else if (booking.workshop_price !== null) {
         listSubtotal =
             booking.workshop_price * Math.max(0, Math.trunc(Number(booking.guests) || 0));
@@ -454,10 +465,40 @@ async function loadBookingsByPaymentId(
         })
     );
 
+    // A booking with price options: its list subtotal is in its own snapshot, not price x seats
+    // (price is the LOWEST option). Separate and best effort, so a database without the
+    // price-options column (or any read failure) still processes the payment as before.
+    const optionsSubtotalById = new Map<string, number>();
+    try {
+        const { data: optionRows, error: optionRowsError } = await serviceClient
+            .from("bookings")
+            .select("id, price_options")
+            .in(
+                "id",
+                rows.map((row) => row.id)
+            );
+        if (!optionRowsError) {
+            for (const optionRow of optionRows ?? []) {
+                const lines = readBookingPriceOptions(
+                    (optionRow as { price_options?: unknown }).price_options
+                );
+                if (lines.length > 0) {
+                    optionsSubtotalById.set(
+                        optionRow.id,
+                        lines.reduce((sum, line) => sum + line.amount, 0)
+                    );
+                }
+            }
+        }
+    } catch {
+        // Falls back to price x seats.
+    }
+
     return rows.map((row) => ({
         ...row,
         workshop: workshopById.get(row.workshop_id) || null,
         workshop_price: priceById.get(row.workshop_id) ?? null,
+        options_list_subtotal: optionsSubtotalById.get(row.id) ?? null,
     })) as BookingNotificationRow[];
 }
 

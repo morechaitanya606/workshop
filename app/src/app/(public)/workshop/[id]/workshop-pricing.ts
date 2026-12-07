@@ -30,6 +30,7 @@ import {
     type Quote,
 } from "@/lib/pricing";
 import { formatCurrency } from "@/lib/utils";
+import { encodePriceOptionCounts, type PriceOptionCounts } from "@/lib/price-options";
 
 /** The short line under "Bookings closed" (BOOKINGS_CLOSED_LABEL) on the workshop page. */
 export const BOOKINGS_CLOSED_NOTE = "New bookings for this workshop are closed.";
@@ -43,6 +44,11 @@ export type AppliedCode = {
     discountValue: number;
     /** The guest count the server checked it for. */
     guests: number;
+    /**
+     * The price option mix it was checked for (encodePriceOptionCounts), for a workshop with
+     * price options: the minimum order depends on the mix, not just the guest count.
+     */
+    optionKey?: string;
 };
 
 /**
@@ -118,6 +124,7 @@ export function toPricingWorkshop(
         | "earlyBirdDiscountType"
         | "earlyBirdDiscountValue"
         | "earlyBirdDaysAfterListing"
+        | "priceOptions"
     >
 ): PricingWorkshop {
     const category = typeof workshop.category === "string" ? workshop.category : "";
@@ -130,6 +137,7 @@ export function toPricingWorkshop(
         earlyBirdDiscountType: workshop.earlyBirdDiscountType ?? null,
         earlyBirdDiscountValue: workshop.earlyBirdDiscountValue ?? null,
         earlyBirdDaysAfterListing: workshop.earlyBirdDaysAfterListing ?? null,
+        priceOptions: workshop.priceOptions ?? [],
     };
 }
 
@@ -166,19 +174,26 @@ export function codeCoupon(
     };
 }
 
-/** True when the code's rules are only known for the guest count the server checked. */
+/**
+ * True when the code's rules are only known for the guest count (and price option mix) the
+ * server checked.
+ */
 export function codeNeedsRecheck(
     code: AppliedCode | null,
     offers: ReadonlyArray<PublicOffer>,
-    guests: number
+    guests: number,
+    optionKey = ""
 ): boolean {
     if (!code) return false;
-    return codeCoupon(code, offers).offer === null && code.guests !== guests;
+    if (codeCoupon(code, offers).offer !== null) return false;
+    return code.guests !== guests || (code.optionKey ?? "") !== optionKey;
 }
 
 export function priceWorkshop(input: {
     workshop: PricingWorkshop;
     guests: number;
+    /** Guests per price option, for a workshop with options (the subtotal is per option). */
+    optionCounts?: PriceOptionCounts | null;
     /** Offers for this workshop (from the server: offersForWorkshop), Early Bird included or not. */
     offers: ReadonlyArray<PublicOffer>;
     code: AppliedCode | null;
@@ -190,7 +205,8 @@ export function priceWorkshop(input: {
     const { workshop, guests, serviceFee, now } = input;
     const closed = input.bookingsClosed === true;
     const live = closed ? [] : offersForWorkshop(input.offers, workshop, now);
-    const context = { workshop, guests, now, purpose: "display" as const };
+    const optionCounts = input.optionCounts ?? null;
+    const context = { workshop, guests, optionCounts, now, purpose: "display" as const };
 
     const autoCoupons = live
         .filter((offer) => offer.kind === "auto")
@@ -201,7 +217,14 @@ export function priceWorkshop(input: {
     let codeRejection: CouponRejection | null = null;
     let codeCandidate: PricingCoupon | null = null;
     if (input.code && !closed) {
-        if (codeNeedsRecheck(input.code, input.offers, guests)) {
+        if (
+            codeNeedsRecheck(
+                input.code,
+                input.offers,
+                guests,
+                encodePriceOptionCounts(optionCounts)
+            )
+        ) {
             codeStatus = "checking";
         } else {
             const { coupon } = codeCoupon(input.code, input.offers);
@@ -222,6 +245,7 @@ export function priceWorkshop(input: {
     const quote = computeQuote({
         workshop,
         guests,
+        optionCounts,
         coupon: best?.coupon ?? null,
         serviceFee,
         now,

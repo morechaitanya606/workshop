@@ -5,6 +5,7 @@ import { requireAuthenticatedUser } from "@/lib/api-auth";
 import { requireSupabaseService } from "@/lib/api-helpers";
 import { handleApiError } from "@/lib/api-route";
 import { enforceRateLimit } from "@/lib/rate-limit";
+import { readBookingPriceOptions } from "@/lib/price-options";
 
 /**
  * Booking history is append-only and never pruned, so an unbounded select grows with the
@@ -87,8 +88,34 @@ export async function GET(request: NextRequest) {
 
         const rows = data || [];
 
+        // Price options bought, read on their own so this list keeps working on a database
+        // without the price-options migration (a failed read just shows none).
+        let rowsWithOptions: Array<(typeof rows)[number] & { price_options?: unknown }> = rows;
+        if (rows.length > 0) {
+            const { data: optionRows, error: optionsError } = await serviceClient
+                .from("bookings")
+                .select("id, price_options")
+                .eq("user_id", auth.user.id)
+                .in(
+                    "id",
+                    rows.map((row) => row.id)
+                );
+            if (!optionsError && Array.isArray(optionRows)) {
+                const byId = new Map(
+                    optionRows.map((row) => [
+                        row.id,
+                        readBookingPriceOptions((row as { price_options?: unknown }).price_options),
+                    ])
+                );
+                rowsWithOptions = rows.map((row) => {
+                    const lines = byId.get(row.id) ?? [];
+                    return lines.length > 0 ? { ...row, price_options: lines } : row;
+                });
+            }
+        }
+
         return NextResponse.json({
-            data: rows,
+            data: rowsWithOptions,
             source: "supabase",
             pagination: {
                 limit,

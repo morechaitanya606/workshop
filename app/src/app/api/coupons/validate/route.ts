@@ -4,7 +4,8 @@ import { requireAuthenticatedUser } from "@/lib/api-auth";
 import { requireSupabaseService } from "@/lib/api-helpers";
 import * as Sentry from "@sentry/nextjs";
 import { enforceRateLimit } from "@/lib/rate-limit";
-import { couponValidateSchema } from "@/lib/validators";
+import { couponValidateSchema, priceOptionCountsSchema } from "@/lib/validators";
+import { readPriceOptions } from "@/lib/price-options";
 import {
     COUPON_OFFERS_SETTING_KEY,
     offerSettingsFor,
@@ -41,6 +42,8 @@ const COUPON_REJECTED = "This coupon code is not valid for this order.";
 const couponValidateRequestSchema = couponValidateSchema.extend({
     workshopId: z.string().trim().max(120).nullable().optional(),
     guests: z.coerce.number().int().min(1).max(20).nullable().optional(),
+    // Guests per price option, for a workshop with options: the subtotal is then per option.
+    priceOptionCounts: priceOptionCountsSchema.nullable().optional(),
 });
 
 /** Only what pricing reads. These columns exist on every database checkout runs against. */
@@ -141,7 +144,7 @@ export async function POST(request: NextRequest) {
             );
         }
 
-        const { code, workshopId, subtotal, guests } = parsed.data;
+        const { code, workshopId, subtotal, guests, priceOptionCounts } = parsed.data;
 
         // Coupons are no longer readable by the anon/authenticated roles: the table holds
         // bearer secrets. Validation runs under the service role behind this
@@ -168,12 +171,20 @@ export async function POST(request: NextRequest) {
         // (seats given), or its category for a category-limited coupon.
         const needsWorkshop = Boolean(workshopId) && (seats !== null || categoryLimited);
 
-        const [setting, workshopRead] = await Promise.all([
+        const [setting, workshopRead, optionsRead] = await Promise.all([
             loadOfferSetting(supabase),
             needsWorkshop
                 ? supabase
                       .from("workshops")
                       .select(WORKSHOP_PRICING_COLUMNS)
+                      .eq("id", workshopId!)
+                      .maybeSingle()
+                : null,
+            // Read on its own: a database without the price-options migration just has none.
+            needsWorkshop && seats !== null
+                ? supabase
+                      .from("workshops")
+                      .select("price_options")
                       .eq("id", workshopId!)
                       .maybeSingle()
                 : null,
@@ -203,11 +214,18 @@ export async function POST(request: NextRequest) {
         // at its advertised end, a hidden code at valid_until. With the seats and a known
         // workshop the post-Early-Bird subtotal is computed here; otherwise the caller's.
         const workshop = toPricingWorkshop(workshopRow, workshopId || "");
+        workshop.priceOptions =
+            optionsRead && !optionsRead.error
+                ? readPriceOptions(
+                      (optionsRead.data as { price_options?: unknown } | null)?.price_options
+                  )
+                : [];
         const exactQuote = seats !== null && workshopRow !== null;
         const callerSubtotal = typeof subtotal === "number" ? subtotal : null;
         const context = {
             workshop,
             guests: seats ?? 1,
+            optionCounts: priceOptionCounts ?? null,
             now: new Date(),
             purpose: "order" as const,
             ...(exactQuote ? {} : { subtotalAfterEarlyBird: callerSubtotal ?? 0 }),
@@ -236,6 +254,7 @@ export async function POST(request: NextRequest) {
             couponDiscount = computeQuote({
                 workshop,
                 guests: seats,
+                optionCounts: priceOptionCounts ?? null,
                 coupon,
                 serviceFee: 0,
                 now: context.now,
