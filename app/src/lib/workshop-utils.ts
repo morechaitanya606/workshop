@@ -6,6 +6,7 @@ import {
     normalizeWorkshopImageUrlInput,
     normalizeWorkshopVideoUrlInput,
 } from "@/lib/workshop-media";
+import { minPriceOptionPrice, readPriceOptions, type PriceOption } from "@/lib/price-options";
 
 const LOCAL_WORKSHOP_IMAGE_PREFIX = "/images/workshops/";
 const LEGACY_LOCAL_IMAGE_EXT_RE = /\.(?:jpe?g|png)(\?.*)?$/i;
@@ -125,10 +126,30 @@ export function mapWorkshopRowToWorkshop(row: Tables<"workshops">): Workshop {
         earlyBirdDiscountType: row.early_bird_discount_type || "percentage",
         earlyBirdDiscountValue: Number(row.early_bird_discount_value || 0),
         earlyBirdDaysAfterListing: Number(row.early_bird_days_after_listing || 0),
+        // Absent before the price-options migration: read as no options.
+        priceOptions: readPriceOptions((row as { price_options?: unknown }).price_options),
         createdAt: row.created_at || undefined,
         approvalStatus: row.approval_status || "approved",
         templateId: row.template_id || undefined,
     };
+}
+
+/**
+ * Validated price options (see `priceOptionsSchema` in validators.ts) as stored on the row:
+ * labels trimmed, an id kept when the form sent one (a held seat refers to its option by id)
+ * and created otherwise. [] for none.
+ */
+export function priceOptionsForWrite(
+    input: ReadonlyArray<{ id?: string; label: string; price: number }> | null | undefined
+): PriceOption[] {
+    if (!Array.isArray(input) || input.length === 0) return [];
+    const used = new Set<string>();
+    return input.map((option, index) => {
+        let id = option.id && !used.has(option.id) ? option.id : `opt_${index + 1}`;
+        while (used.has(id)) id = `${id}_${index + 1}`;
+        used.add(id);
+        return { id, label: option.label.trim(), price: Math.trunc(option.price) };
+    });
 }
 
 type BuildWorkshopInsertOptions = {
@@ -257,6 +278,14 @@ function buildWorkshopRow(
         early_bird_days_after_listing: input.earlyBirdDaysAfterListing ?? 0,
         approval_status: options.approvalStatus ?? "approved",
     };
+
+    // Only written when the workshop has options, so a database without the price-options
+    // migration keeps accepting ordinary workshops. `price` becomes the lowest option price.
+    const priceOptions = priceOptionsForWrite(input.priceOptions);
+    if (priceOptions.length > 0) {
+        payload.price_options = priceOptions as unknown as Json;
+        payload.price = minPriceOptionPrice(priceOptions) ?? input.price;
+    }
 
     return payload;
 }

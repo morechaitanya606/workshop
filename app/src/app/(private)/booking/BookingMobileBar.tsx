@@ -28,6 +28,7 @@ export default function BookingMobileBar({
     awaitingConfirmation,
     confirmBusy,
     onPay,
+    optionSummary,
 }: {
     /** Null while the service fee is unknown: a placeholder, never a guessed total. */
     total: number | null;
@@ -47,6 +48,8 @@ export default function BookingMobileBar({
     /** A paid order is being confirmed right now (else it waits for a connection or a login). */
     confirmBusy: boolean;
     onPay: () => void;
+    /** The price options in the total ("2 × With sugar, 1 × Without sugar"), one short line. */
+    optionSummary?: string;
 }) {
     const showSummary = () => {
         document
@@ -134,6 +137,11 @@ export default function BookingMobileBar({
                                 </span>
                                 <HoldTimerChip remainingMs={holdRemainingMs} />
                             </span>
+                            {optionSummary && (
+                                <span className="block truncate text-[11px] font-inter text-dark-secondary">
+                                    {optionSummary}
+                                </span>
+                            )}
                             {savings > 0 && (
                                 <span className="block whitespace-nowrap text-[11px] font-inter font-semibold text-emerald-700">
                                     You save {formatCurrency(savings)}

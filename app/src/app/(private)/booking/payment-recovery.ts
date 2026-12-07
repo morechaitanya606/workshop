@@ -57,6 +57,8 @@ export type ConfirmedBookingRecord = {
     holdId: string;
     guests: number;
     attendeeName: string;
+    /** The price options bought ("2 × With sugar, 1 × Without sugar"), when there were any. */
+    optionSummary?: string;
     userId?: string;
     booking: ConfirmedBooking;
 };
@@ -295,6 +297,9 @@ export function findConfirmedBooking(
         holdId,
         guests: Number.isInteger(guests) && guests > 0 ? guests : 1,
         attendeeName: typeof raw.attendeeName === "string" ? raw.attendeeName : "",
+        ...(typeof raw.optionSummary === "string" && raw.optionSummary.trim()
+            ? { optionSummary: raw.optionSummary.trim().slice(0, 300) }
+            : {}),
         ...(owner ? { userId: owner } : {}),
         booking: raw.booking as ConfirmedBooking,
     };

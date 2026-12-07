@@ -17,7 +17,23 @@
  *   + service fee (never discounted)
  *
  * Prices are GST-inclusive; GST is display text only and never calculated.
+ *
+ * Price options (src/lib/price-options.ts): when a workshop has options and the caller passes
+ * valid `optionCounts`, the list subtotal is the sum of option price x guests instead of
+ * price x guests. Everything after it (Early Bird, coupon, fee) is unchanged; fixed Early Bird
+ * stays value x guests. Without valid counts the workshop's `price` (the lowest option, a
+ * "from" price) is used, which is only right for display: checkout refuses such an order.
  */
+
+import {
+    hasPriceOptions,
+    priceOptionCountsProblem,
+    priceOptionLines,
+    priceOptionsSubtotal,
+    type PriceOption,
+    type PriceOptionCounts,
+    type PriceOptionLine,
+} from "@/lib/price-options";
 
 /**
  * Advertised offers (coupons with a non-hidden "coupon_offers" entry, see PricingCoupon
@@ -46,6 +62,8 @@ export type PricingWorkshop = {
     earlyBirdDiscountType?: string | null;
     earlyBirdDiscountValue?: number | null;
     earlyBirdDaysAfterListing?: number | null;
+    /** Workshop price options; empty or absent for a plain price. */
+    priceOptions?: PriceOption[] | null;
 };
 
 export type PricingCoupon = {
@@ -100,6 +118,8 @@ export type CouponRejection =
 export type CouponContext = {
     workshop: PricingWorkshop;
     guests: number;
+    /** Guests per price option, for a workshop with options. */
+    optionCounts?: PriceOptionCounts | null;
     /** Computed from the workshop, guests and `now` when omitted. */
     subtotalAfterEarlyBird?: number;
     now: PricingInstant;
@@ -124,6 +144,36 @@ function wholeGuests(guests: unknown): number {
 
 function unitPrice(price: unknown): number {
     return Math.max(0, Number(price) || 0);
+}
+
+/**
+ * True when the workshop has price options and `counts` books exactly `guests` seats on them:
+ * the subtotal is then priced per option.
+ */
+export function usesPriceOptions(
+    workshop: Pick<PricingWorkshop, "priceOptions">,
+    guests: number,
+    counts: PriceOptionCounts | null | undefined
+): boolean {
+    const options = workshop.priceOptions;
+    if (!options || !hasPriceOptions(options)) return false;
+    return priceOptionCountsProblem(options, counts, wholeGuests(guests)) === null;
+}
+
+/**
+ * The list subtotal (before any discount): the option subtotal when `counts` are valid for a
+ * workshop with options, otherwise price x guests. Mirrors v_original_subtotal in the RPC.
+ */
+export function listSubtotalFor(
+    workshop: Pick<PricingWorkshop, "price" | "priceOptions">,
+    guests: number,
+    counts?: PriceOptionCounts | null
+): number {
+    const whole = wholeGuests(guests);
+    if (usesPriceOptions(workshop, whole, counts)) {
+        return priceOptionsSubtotal(workshop.priceOptions as PriceOption[], counts);
+    }
+    return unitPrice(workshop.price) * whole;
 }
 
 /** date_trunc('day', ...) in UTC, matching Postgres on Supabase (session time zone UTC). */
@@ -191,6 +241,11 @@ export type EarlyBirdInput = {
     /** Price per guest, in rupees. */
     price: number;
     guests: number;
+    /**
+     * The list subtotal, when it is not price x guests (a workshop with price options). The
+     * percentage Early Bird is taken from it; the fixed one stays value x guests.
+     */
+    subtotal?: number;
     enabled?: boolean | null;
     discountType?: string | null;
     discountValue?: number | null;
@@ -230,7 +285,10 @@ function earlyBirdConfigured(input: {
 export function computeEarlyBirdDiscount(input: EarlyBirdInput): number {
     const guests = wholeGuests(input.guests);
     const price = unitPrice(input.price);
-    const subtotal = price * guests;
+    const subtotal =
+        typeof input.subtotal === "number" && Number.isFinite(input.subtotal)
+            ? Math.max(0, Math.trunc(input.subtotal))
+            : price * guests;
     const value = Math.max(0, Number(input.discountValue) || 0);
     const daysAfterListing = Math.max(0, Number(input.daysAfterListing) || 0);
 
@@ -283,11 +341,13 @@ export function activeEarlyBirdEndsAt(
 function workshopEarlyBirdDiscount(
     workshop: PricingWorkshop,
     guests: number,
-    now: PricingInstant
+    now: PricingInstant,
+    optionCounts?: PriceOptionCounts | null
 ): number {
     return computeEarlyBirdDiscount({
         price: workshop.price,
         guests,
+        subtotal: listSubtotalFor(workshop, guests, optionCounts),
         enabled: workshop.earlyBirdEnabled,
         discountType: workshop.earlyBirdDiscountType,
         discountValue: workshop.earlyBirdDiscountValue,
@@ -347,8 +407,11 @@ function resolveSubtotalAfterEarlyBird(ctx: CouponContext): number {
         return Math.max(0, ctx.subtotalAfterEarlyBird);
     }
     const guests = wholeGuests(ctx.guests);
-    const listSubtotal = unitPrice(ctx.workshop.price) * guests;
-    return Math.max(0, listSubtotal - workshopEarlyBirdDiscount(ctx.workshop, guests, ctx.now));
+    const listSubtotal = listSubtotalFor(ctx.workshop, guests, ctx.optionCounts);
+    return Math.max(
+        0,
+        listSubtotal - workshopEarlyBirdDiscount(ctx.workshop, guests, ctx.now, ctx.optionCounts)
+    );
 }
 
 /**
@@ -482,6 +545,11 @@ export function pickBestCoupon(
 export type QuoteInput = {
     workshop: PricingWorkshop;
     guests: number;
+    /**
+     * Guests per price option. Used only when the workshop has options and the counts add up
+     * to `guests`; otherwise the quote uses `workshop.price` (see usesPriceOptions).
+     */
+    optionCounts?: PriceOptionCounts | null;
     /** Applied only when couponRejection(coupon, purpose) is null. */
     coupon?: PricingCoupon | null;
     serviceFee: number;
@@ -493,8 +561,14 @@ export type QuoteInput = {
 };
 
 export type Quote = {
+    /** Price per guest; with price options, the workshop's lowest ("from") price. */
     listUnitPrice: number;
     guests: number;
+    /**
+     * One line per chosen price option (label, price, guests, amount) when the quote is priced
+     * per option, otherwise []. Their amounts add up to listSubtotal.
+     */
+    optionLines: PriceOptionLine[];
     listSubtotal: number;
     earlyBirdDiscount: number;
     subtotalAfterEarlyBird: number;
@@ -523,8 +597,17 @@ export function parseServiceFee(raw: unknown, fallback = 99): number {
 export function computeQuote(input: QuoteInput): Quote {
     const guests = wholeGuests(input.guests);
     const listUnitPrice = unitPrice(input.workshop.price);
-    const listSubtotal = listUnitPrice * guests;
-    const earlyBirdDiscount = workshopEarlyBirdDiscount(input.workshop, guests, input.now);
+    const perOption = usesPriceOptions(input.workshop, guests, input.optionCounts);
+    const optionLines = perOption
+        ? priceOptionLines(input.workshop.priceOptions as PriceOption[], input.optionCounts)
+        : [];
+    const listSubtotal = listSubtotalFor(input.workshop, guests, input.optionCounts);
+    const earlyBirdDiscount = workshopEarlyBirdDiscount(
+        input.workshop,
+        guests,
+        input.now,
+        input.optionCounts
+    );
     const subtotalAfterEarlyBird = Math.max(0, listSubtotal - earlyBirdDiscount);
 
     let couponId: string | null = null;
@@ -535,6 +618,7 @@ export function computeQuote(input: QuoteInput): Quote {
         rejection = couponRejection(input.coupon, {
             workshop: input.workshop,
             guests,
+            optionCounts: input.optionCounts,
             subtotalAfterEarlyBird,
             now: input.now,
             purpose: input.purpose ?? "order",
@@ -551,6 +635,7 @@ export function computeQuote(input: QuoteInput): Quote {
     return {
         listUnitPrice,
         guests,
+        optionLines,
         listSubtotal,
         earlyBirdDiscount,
         subtotalAfterEarlyBird,

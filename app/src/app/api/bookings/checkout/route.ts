@@ -19,7 +19,17 @@ import { BOOKING_CUTOFF_HOURS, isBookingClosedNow } from "@/lib/booking-time";
 import {
     getWorkshopApprovalStatus,
     isMissingApprovalStatusColumnError,
+    isMissingColumnError,
 } from "@/lib/workshop-approval-compat";
+import {
+    encodePriceOptionCounts,
+    hasPriceOptions,
+    parsePriceOptionCounts,
+    parsePriceOptions,
+    priceOptionCountsProblem,
+    type PriceOption,
+    type PriceOptionCounts,
+} from "@/lib/price-options";
 import {
     computeQuote,
     couponFromRow,
@@ -162,6 +172,14 @@ function buildOrderNotes(params: {
     if (quote.couponId) {
         notes.couponId = quote.couponId;
     }
+    // Which price options were bought ("id:2,id2:1"), for reconciliation. The price itself is
+    // re-derived from the hold at confirmation, never from this note.
+    const optionCounts = encodePriceOptionCounts(
+        Object.fromEntries(quote.optionLines.map((line) => [line.id, line.guests]))
+    );
+    if (optionCounts && optionCounts.length <= 256) {
+        notes.priceOptions = optionCounts;
+    }
     return notes;
 }
 
@@ -180,6 +198,40 @@ function toPricingWorkshop(
         earlyBirdDiscountValue: workshop.early_bird_discount_value ?? null,
         earlyBirdDaysAfterListing: workshop.early_bird_days_after_listing ?? null,
     };
+}
+
+/**
+ * The hold's price option choice and its workshop's options, read on their own so the main
+ * hold read keeps working on a database without the price-options migration (that database
+ * has no options: ok, [], null). Any other failure, or a stored list that cannot be read
+ * exactly, is not ok: the price cannot be worked out.
+ */
+async function loadHoldPriceOptions(
+    serviceClient: SupabaseServerClient,
+    holdId: string
+): Promise<
+    | { ok: true; options: PriceOption[]; counts: PriceOptionCounts | null }
+    | { ok: false; error: unknown }
+> {
+    const { data, error } = await serviceClient
+        .from("booking_holds")
+        .select("price_option_counts, workshop:workshops ( price_options )")
+        .eq("id", holdId)
+        .maybeSingle();
+    if (error) {
+        return isMissingColumnError(error)
+            ? { ok: true, options: [], counts: null }
+            : { ok: false, error };
+    }
+    const row = data as {
+        price_option_counts?: unknown;
+        workshop?: { price_options?: unknown } | null;
+    } | null;
+    const options = parsePriceOptions(row?.workshop?.price_options);
+    if (!options) {
+        return { ok: false, error: new Error("PRICE_OPTIONS_INVALID") };
+    }
+    return { ok: true, options, counts: parsePriceOptionCounts(row?.price_option_counts) };
 }
 
 /** A read that never throws, bounded by SETTINGS_READ_DEADLINE_MS; `fallback` once it passes. */
@@ -288,6 +340,7 @@ function appliedCouponLabel(
 /** The quote as the booking page may see it: amounts and the applied coupon's label only. */
 function quoteForClient(quote: Quote, couponLabel: string | null) {
     return {
+        optionLines: quote.optionLines,
         listSubtotal: quote.listSubtotal,
         earlyBirdDiscount: quote.earlyBirdDiscount,
         couponDiscount: quote.couponDiscount,
@@ -1108,6 +1161,33 @@ export async function POST(request: NextRequest) {
         // From the hold row, never the request: the seats cannot change after the hold.
         const guests = Number(hold.guests || 0);
 
+        // Price options: the choice was stored on the hold by the hold route. Priced from
+        // there only, like the seats, and recomputed the same way by confirm_booking_from_hold.
+        const holdOptions = await loadHoldPriceOptions(serviceClient, hold.id);
+        if (!holdOptions.ok) {
+            if (!isPaymentConfirmation) {
+                return checkoutRefusal(
+                    "We could not check the current price right now. Please try again.",
+                    PRICE_CHECK_FAILED_CODE,
+                    503
+                );
+            }
+            // Thrown, so the catch below reconciles the payment instead of guessing a price.
+            throw holdOptions.error;
+        }
+        pricingWorkshop.priceOptions = holdOptions.options;
+        const optionCounts = holdOptions.counts;
+        if (!isPaymentConfirmation && hasPriceOptions(holdOptions.options)) {
+            const problem = priceOptionCountsProblem(holdOptions.options, optionCounts, guests);
+            if (problem) {
+                // The options changed since the seats were held. No money has moved.
+                return checkoutRefusal(
+                    "The options for this workshop have changed. Please choose them again.",
+                    problem
+                );
+            }
+        }
+
         // Fetch dynamic service fee. No row means the default fee, as before; a read that FAILED
         // is not that, and the order branch below refuses it instead of charging the default.
         // (A confirmation prices with the fee snapshotted in the order notes; the live fee only
@@ -1203,7 +1283,13 @@ export async function POST(request: NextRequest) {
             }
 
             const now = new Date();
-            const context = { workshop: pricingWorkshop, guests, now, purpose: "order" as const };
+            const context = {
+                workshop: pricingWorkshop,
+                guests,
+                optionCounts,
+                now,
+                purpose: "order" as const,
+            };
             const typedCoupon =
                 typedRead && typedRead.ok && typedRead.row
                     ? pricingCouponFromRow(typedRead.row, offerCoupons.setting)
@@ -1234,6 +1320,7 @@ export async function POST(request: NextRequest) {
             const quote = computeQuote({
                 workshop: pricingWorkshop,
                 guests,
+                optionCounts,
                 coupon: best?.coupon ?? null,
                 serviceFee: liveServiceFee,
                 now,
@@ -1342,6 +1429,7 @@ export async function POST(request: NextRequest) {
         const quote = computeQuote({
             workshop: pricingWorkshop,
             guests,
+            optionCounts,
             coupon: couponRead?.ok ? couponFromRow(couponRead.row) : null,
             serviceFee,
             now: new Date(),

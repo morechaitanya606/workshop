@@ -29,6 +29,8 @@ export type WorkshopTicketProps = {
     guests: number;
     totalPaid: number;
     prefersReducedMotion?: boolean;
+    /** The price options bought ("2 × With sugar, 1 × Without sugar"); absent without options. */
+    optionSummary?: string | null;
 };
 
 /** "" while the booking id is unknown: a number made from nothing would be wrong. */
@@ -89,6 +91,7 @@ export default function WorkshopTicket({
     guests,
     totalPaid,
     prefersReducedMotion = false,
+    optionSummary,
 }: WorkshopTicketProps) {
     const [linkCopied, setLinkCopied] = useState(false);
     const ticketNumber = useMemo(() => generateTicketNumber(bookingId), [bookingId]);
@@ -258,6 +261,11 @@ export default function WorkshopTicket({
                                         <Armchair className="h-3.5 w-3.5" aria-hidden="true" />
                                         Admit {guests}
                                     </div>
+                                    {optionSummary && (
+                                        <p className="min-w-0 break-words text-xs font-inter font-semibold text-dark-secondary">
+                                            {optionSummary}
+                                        </p>
+                                    )}
                                 </div>
                             </div>
                         </div>

@@ -5,6 +5,7 @@
  * page shows a Retry instead of "Workshop not found" or "Invalid coupon".
  */
 
+import type { PriceOptionCounts } from "@/lib/price-options";
 import { ApiClientError, isApiClientError, toApiErrorMessage } from "@/lib/api-client";
 import type { PublicOffer, PublicOfferKind } from "@/lib/offers";
 import type { AppliedCoupon } from "./types";
@@ -220,6 +221,8 @@ export async function checkCouponCode(params: {
     /** The post-Early-Bird subtotal, which the minimum order is measured on. */
     subtotal: number;
     guests: number;
+    /** Guests per price option, for a workshop with options (the minimum order uses it). */
+    priceOptionCounts?: PriceOptionCounts | null;
     accessToken?: string | null;
     timeoutMs?: number;
 }): Promise<CouponCheck> {
@@ -243,6 +246,9 @@ export async function checkCouponCode(params: {
                 workshopId: params.workshopId,
                 subtotal: params.subtotal,
                 guests: params.guests,
+                ...(params.priceOptionCounts && Object.keys(params.priceOptionCounts).length > 0
+                    ? { priceOptionCounts: params.priceOptionCounts }
+                    : {}),
             }),
             cache: "no-store",
             signal: controller.signal,

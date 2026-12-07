@@ -6,6 +6,7 @@ import type { ChatLocale } from "@/lib/chatbot-language";
 import { cardOfferFor, type CardOffer, type PublicOffer } from "@/lib/offers";
 import { formatIstDateTime } from "@/lib/seo";
 import { isBookingClosed } from "@/lib/workshop-availability";
+import { hasPriceOptions } from "@/lib/price-options";
 
 /**
  * Prompt and context building for the chatbot LLM call. Pure functions, no I/O, so they can
@@ -46,6 +47,14 @@ export function workshopPriceText(
 ) {
     const format = options.formatAmount ?? formatRupees;
     const regular = format(workshop.price);
+    // Price options: each guest picks one, so name them all. Offers are left to the booking
+    // page, which prices them per option (the card offer maths only knows one price).
+    if (hasPriceOptions(workshop.priceOptions)) {
+        const choices = (workshop.priceOptions ?? [])
+            .map((option) => `${cleanPromptText(option.label, 40)} ${format(option.price)}`)
+            .join(", ");
+        return `from ${regular} per person (each guest picks one: ${choices})`;
+    }
     const listText = `${regular} per person`;
     if (isChatWorkshopClosed(workshop, options.pricing)) return listText;
 

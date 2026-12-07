@@ -1,4 +1,5 @@
 import type { SupabaseServerClient } from "@/lib/supabase-server";
+import { readBookingPriceOptions, type PriceOptionLine } from "@/lib/price-options";
 
 type WorkshopOwnerLookup = {
     exists: boolean;
@@ -15,6 +16,8 @@ export type ConfirmedWorkshopAttendee = {
     status: string;
     attended: boolean;
     created_at: string;
+    /** The price options this booking bought (only present when it has some). */
+    price_options?: PriceOptionLine[];
 };
 
 function getErrorMessage(error: unknown) {
@@ -133,25 +136,33 @@ export async function getConfirmedWorkshopAttendees(
     serviceClient: SupabaseServerClient,
     workshopId: string
 ): Promise<ConfirmedWorkshopAttendee[]> {
+    // "*" so columns a database may not have yet (attended, price_options) read as undefined
+    // instead of failing the query.
     const primaryQuery = await serviceClient
         .from("bookings")
-        .select("id, first_name, last_name, email, phone, guests, status, attended, created_at")
+        .select("*")
         .eq("workshop_id", workshopId)
         .eq("status", "confirmed")
         .order("created_at", { ascending: true });
 
     if (!primaryQuery.error) {
-        return (Array.isArray(primaryQuery.data) ? primaryQuery.data : []).map((booking) => ({
-            id: booking.id,
-            first_name: booking.first_name,
-            last_name: booking.last_name,
-            email: booking.email,
-            phone: booking.phone,
-            guests: booking.guests,
-            status: booking.status,
-            attended: Boolean(booking.attended),
-            created_at: booking.created_at,
-        }));
+        return (Array.isArray(primaryQuery.data) ? primaryQuery.data : []).map((booking) => {
+            const priceOptions = readBookingPriceOptions(
+                (booking as { price_options?: unknown }).price_options
+            );
+            return {
+                id: booking.id,
+                first_name: booking.first_name,
+                last_name: booking.last_name,
+                email: booking.email,
+                phone: booking.phone,
+                guests: booking.guests,
+                status: booking.status,
+                attended: Boolean(booking.attended),
+                created_at: booking.created_at,
+                ...(priceOptions.length > 0 ? { price_options: priceOptions } : {}),
+            };
+        });
     }
 
     if (!isMissingColumnError(primaryQuery.error, "attended")) {

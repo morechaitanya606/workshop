@@ -338,3 +338,124 @@ describe("order_created reconciliation", () => {
         expect(parseCheckoutQuote({ ...serverQuote, total: serverQuote.total + 1 })).toBeNull();
     });
 });
+
+describe("price options (each guest picks one)", () => {
+    const bread: PricingWorkshop = {
+        ...workshop,
+        id: "bread-1",
+        price: 1000,
+        priceOptions: [
+            { id: "sugar", label: "With sugar", price: 1200 },
+            { id: "plain", label: "Without sugar", price: 1000 },
+        ],
+    };
+
+    it("prices each option for its guests and lists one line per option", () => {
+        const price = buildBookingPrice({
+            workshop: bread,
+            guests: 3,
+            optionCounts: { sugar: 2, plain: 1 },
+            offers: [],
+            applied: null,
+            serviceFee: 99,
+            now: NOW,
+        });
+        expect(price.listSubtotal).toBe(1200 * 2 + 1000);
+        expect(price.total).toBe(3400 + 99);
+        expect(price.optionLines).toEqual([
+            { id: "sugar", label: "With sugar", price: 1200, guests: 2, amount: 2400 },
+            { id: "plain", label: "Without sugar", price: 1000, guests: 1, amount: 1000 },
+        ]);
+        expectSameAsQuote(
+            price,
+            computeQuote({
+                workshop: bread,
+                guests: 3,
+                optionCounts: { sugar: 2, plain: 1 },
+                serviceFee: 99,
+                now: NOW,
+            })
+        );
+    });
+
+    it("has no option lines for a workshop with a plain price", () => {
+        const price = buildBookingPrice({
+            workshop,
+            guests: 2,
+            offers: [],
+            applied: null,
+            serviceFee: 99,
+            now: NOW,
+        });
+        expect(price.optionLines).toEqual([]);
+    });
+
+    const shown = buildBookingPrice({
+        workshop: bread,
+        guests: 3,
+        optionCounts: { sugar: 2, plain: 1 },
+        offers: [],
+        applied: null,
+        serviceFee: 99,
+        now: NOW,
+    });
+    const quote = {
+        listSubtotal: 3400,
+        earlyBirdDiscount: 0,
+        couponDiscount: 0,
+        couponId: null,
+        couponLabel: null,
+        subtotal: 3400,
+        serviceFee: 99,
+        total: 3499,
+        savings: 0,
+    };
+
+    it("reads the server's option lines when they add up to its list subtotal", () => {
+        const optionLines = [
+            { id: "sugar", label: "With sugar", price: 1200, guests: 2, amount: 2400 },
+            { id: "plain", label: "Without sugar", price: 1000, guests: 1, amount: 1000 },
+        ];
+        expect(parseCheckoutQuote({ ...quote, optionLines })?.optionLines).toEqual(optionLines);
+        // Lines that do not add up are dropped, not the whole quote.
+        const wrong = [{ ...optionLines[0], amount: 2000 }, optionLines[1]];
+        const parsed = parseCheckoutQuote({ ...quote, optionLines: wrong });
+        expect(parsed?.total).toBe(3499);
+        expect(parsed?.optionLines).toBeUndefined();
+    });
+
+    it("shows the server's option lines after an order, else the local ones that still fit", () => {
+        const serverLines = [
+            { id: "sugar", label: "With sugar", price: 1300, guests: 2, amount: 2600 },
+            { id: "plain", label: "Without sugar", price: 1000, guests: 1, amount: 1000 },
+        ];
+        const changed = reconcileOrder({
+            shownTotal: shown.total,
+            orderAmountPaise: 369_900,
+            quote: {
+                ...quote,
+                listSubtotal: 3600,
+                subtotal: 3600,
+                total: 3699,
+                optionLines: serverLines,
+            },
+        });
+        expect(changed.changed).toBe(true);
+        expect(priceLinesFromServer(changed, shown).optionLines).toEqual(serverLines);
+
+        const same = reconcileOrder({
+            shownTotal: shown.total,
+            orderAmountPaise: 349_900,
+            quote,
+        });
+        expect(priceLinesFromServer(same, shown).optionLines).toEqual(shown.optionLines);
+
+        // The server's list subtotal no longer matches the local lines: no per-option lines.
+        const repriced = reconcileOrder({
+            shownTotal: shown.total,
+            orderAmountPaise: 369_900,
+            quote: { ...quote, listSubtotal: 3600, subtotal: 3600, total: 3699 },
+        });
+        expect(priceLinesFromServer(repriced, shown).optionLines).toEqual([]);
+    });
+});

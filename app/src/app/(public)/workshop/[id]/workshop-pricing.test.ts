@@ -484,3 +484,110 @@ describe("toPricingWorkshop", () => {
         expect(mapped.earlyBirdEnabled).toBe(false);
     });
 });
+
+describe("price options on the workshop page", () => {
+    const options = [
+        { id: "opt_sugar", label: "With sugar", price: 1200 },
+        { id: "opt_plain", label: "Without sugar", price: 1000 },
+    ];
+    const optionWorkshop: PricingWorkshop = {
+        ...workshop,
+        price: 1000,
+        earlyBirdEnabled: false,
+        priceOptions: options,
+    };
+    const mix = { opt_sugar: 2, opt_plain: 1 };
+
+    it("prices every seat at its option and lists one line per option", () => {
+        const { quote } = priceWorkshop({
+            workshop: optionWorkshop,
+            guests: 3,
+            optionCounts: mix,
+            offers: [],
+            code: null,
+            serviceFee: FEE,
+            now: NOW,
+        });
+        expect(quote.listSubtotal).toBe(3400);
+        expect(quote.optionLines).toEqual([
+            { id: "opt_sugar", label: "With sugar", price: 1200, guests: 2, amount: 2400 },
+            { id: "opt_plain", label: "Without sugar", price: 1000, guests: 1, amount: 1000 },
+        ]);
+        expect(quote.total).toBe(3400 + FEE);
+    });
+
+    it("takes offers and the Early Bird off the option subtotal", () => {
+        const withOffer = priceWorkshop({
+            workshop: optionWorkshop,
+            guests: 3,
+            optionCounts: mix,
+            offers: [auto10],
+            code: null,
+            serviceFee: FEE,
+            now: NOW,
+        }).quote;
+        expect(withOffer.couponDiscount).toBe(340);
+        expect(withOffer.total).toBe(3400 - 340 + FEE);
+
+        const earlyBird = priceWorkshop({
+            workshop: { ...optionWorkshop, earlyBirdEnabled: true },
+            guests: 3,
+            optionCounts: mix,
+            offers: [],
+            code: null,
+            serviceFee: FEE,
+            now: NOW,
+        }).quote;
+        expect(earlyBird.earlyBirdDiscount).toBe(340);
+    });
+
+    it("matches computeQuote, which checkout charges with", () => {
+        const page = priceWorkshop({
+            workshop: optionWorkshop,
+            guests: 3,
+            optionCounts: mix,
+            offers: [auto10],
+            code: null,
+            serviceFee: FEE,
+            now: NOW,
+        }).quote;
+        const charged = computeQuote({
+            workshop: optionWorkshop,
+            guests: 3,
+            optionCounts: mix,
+            coupon: pricingCouponFromOffer(auto10),
+            serviceFee: FEE,
+            now: NOW,
+            purpose: "order",
+        });
+        expect(page.total).toBe(charged.total);
+        expect(page.optionLines).toEqual(charged.optionLines);
+    });
+
+    it("toPricingWorkshop copies the options ([] without any)", () => {
+        const base = {
+            id: "bread-1",
+            price: 1000,
+            category: "Baking",
+            createdAt: "2026-10-22T10:00:00.000Z",
+        };
+        expect(toPricingWorkshop({ ...base, priceOptions: options }).priceOptions).toEqual(options);
+        expect(toPricingWorkshop(base).priceOptions).toEqual([]);
+    });
+
+    it("re-checks a hidden code when the option mix changes, not only the guest count", () => {
+        const code = {
+            code: "HIDDEN",
+            couponId: "00000000-0000-4000-8000-0000000000aa",
+            discountType: "percentage" as const,
+            discountValue: 10,
+            guests: 3,
+            optionKey: "opt_sugar:2,opt_plain:1",
+        };
+        expect(codeNeedsRecheck(code, [], 3, "opt_sugar:2,opt_plain:1")).toBe(false);
+        expect(codeNeedsRecheck(code, [], 3, "opt_sugar:1,opt_plain:2")).toBe(true);
+        // A workshop without options: same rule as before (the guest count only).
+        expect(codeNeedsRecheck({ ...code, optionKey: undefined }, [], 3)).toBe(false);
+        expect(codeNeedsRecheck({ ...code, optionKey: undefined }, [], 2)).toBe(true);
+    });
+});
