@@ -1454,8 +1454,24 @@ export type AdminPaymentReconciliation = {
     refunded_paise: number;
     missing_capture: boolean;
     booking_exists: boolean;
+    booking_status: string | null;
+    earning_id: string | null;
+    earning_status: string | null;
+    earning_amount_paise: number | null;
+    earning_fee_paise: number | null;
     updated_at: string;
 };
+
+export function resolveAdminPaymentReconciliation(
+    accessToken: string,
+    body: import("@/lib/payment-review").PaymentReviewInput
+) {
+    return apiRequest<{ reviewId: string }>("/api/admin/payment-reconciliation", {
+        accessToken,
+        method: "POST",
+        body,
+    });
+}
 
 export function getAdminPaymentReconciliation(accessToken: string) {
     return apiRequest<{ entries: AdminPaymentReconciliation[] }>(

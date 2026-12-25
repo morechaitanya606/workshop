@@ -14,7 +14,8 @@ import {
     type AdminPaymentReconciliation,
 } from "@/lib/api-client";
 import { useAuth } from "@/lib/auth-context";
-import { formatCurrency, formatDate } from "@/lib/utils";
+import { formatDate } from "@/lib/utils";
+import PaymentReviewEntry, { formatPayoutCurrency } from "./PaymentReviewEntry";
 
 export default function AdminPayoutsPage() {
     const { session } = useAuth();
@@ -88,7 +89,7 @@ export default function AdminPayoutsPage() {
         if (!session?.access_token) return;
 
         const confirmation = window.confirm(
-            `Mark ${formatCurrency(balance.availableBalance)} as paid to ${balance.name}?`
+            `Mark ${formatPayoutCurrency(balance.availableBalance)} as paid to ${balance.name}?`
         );
         if (!confirmation) return;
 
@@ -145,8 +146,9 @@ export default function AdminPayoutsPage() {
                     Payment review queue
                 </h2>
                 <p className="mt-2 text-sm text-dark-muted">
-                    Unresolved captures and refund allocations. Compare against Razorpay before
-                    recording a payout or refund. No funds are moved by this queue.
+                    Unresolved captures and refund allocations. Compare against Razorpay and record
+                    the reviewed amounts with an accounting reference. Approving a review adjusts
+                    only the eligible unpaid ledger; no funds are moved by this queue.
                 </p>
                 {reconciliationError ? (
                     <p role="alert" className="mt-2 text-sm text-red-700">
@@ -160,15 +162,12 @@ export default function AdminPayoutsPage() {
                 ) : (
                     <ul className="mt-3 space-y-2 text-sm">
                         {reconciliation.map((entry) => (
-                            <li
-                                key={entry.payment_id}
-                                className="break-words rounded-lg bg-white p-3"
-                            >
-                                <strong>{entry.payment_id}</strong> · captured{" "}
-                                {formatCurrency(Number(entry.payment_paise) / 100)} · refunded{" "}
-                                {formatCurrency(Number(entry.refunded_paise) / 100)} ·
-                                {entry.booking_exists ? " Booking found" : " No booking found"}
-                            </li>
+                            <PaymentReviewEntry
+                                key={`${entry.payment_id}:${entry.updated_at}`}
+                                entry={entry}
+                                accessToken={session?.access_token}
+                                onResolved={() => setReloadKey((prev) => prev + 1)}
+                            />
                         ))}
                     </ul>
                 )}
@@ -214,7 +213,7 @@ export default function AdminPayoutsPage() {
                                                 </div>
                                                 <div className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-4 py-2 text-sm font-inter font-semibold text-emerald-900">
                                                     <IndianRupee className="w-4 h-4" />
-                                                    {formatCurrency(balance.availableBalance)}
+                                                    {formatPayoutCurrency(balance.availableBalance)}
                                                 </div>
                                             </div>
 
@@ -279,7 +278,7 @@ export default function AdminPayoutsPage() {
                                                 </p>
                                             </div>
                                             <div className="text-sm font-inter font-semibold text-dark">
-                                                {formatCurrency(Number(payout.amount || 0))}
+                                                {formatPayoutCurrency(Number(payout.amount || 0))}
                                             </div>
                                         </div>
 
