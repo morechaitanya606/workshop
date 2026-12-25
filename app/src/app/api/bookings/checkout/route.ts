@@ -1233,13 +1233,6 @@ export async function POST(request: NextRequest) {
             // The admin "Bookings closed" switch stops NEW bookings only. It is checked here
             // and at hold creation, never at confirmation: an order created before the switch
             // still becomes a booking and is never refunded for it.
-            if (!closed.ok) {
-                return checkoutRefusal(
-                    BOOKINGS_STATUS_UNAVAILABLE_MESSAGE,
-                    BOOKINGS_STATUS_UNAVAILABLE_CODE,
-                    503
-                );
-            }
             if (isBookingClosed(hold.workshop_id, closed.ids)) {
                 return checkoutRefusal(BOOKINGS_CLOSED_MESSAGE, BOOKINGS_CLOSED_CODE);
             }
@@ -1267,6 +1260,16 @@ export async function POST(request: NextRequest) {
                 return checkoutRefusal(
                     "We could not check the current price right now. Please try again.",
                     PRICE_CHECK_FAILED_CODE,
+                    503
+                );
+            }
+
+            // Preserve the existing price-refusal contract if both independent checks fail.
+            // An unavailable closure check still refuses every new order before any charge.
+            if (!closed.ok) {
+                return checkoutRefusal(
+                    BOOKINGS_STATUS_UNAVAILABLE_MESSAGE,
+                    BOOKINGS_STATUS_UNAVAILABLE_CODE,
                     503
                 );
             }
