@@ -1,3 +1,4 @@
+import type { PaymentReviewInput } from "@/lib/payment-review";
 import type { PriceOption, PriceOptionCounts, PriceOptionLine } from "@/lib/price-options";
 import type { Workshop } from "@/lib/data";
 import type { SpecialPageSettings } from "@/lib/special-page";
@@ -1464,7 +1465,7 @@ export type AdminPaymentReconciliation = {
 
 export function resolveAdminPaymentReconciliation(
     accessToken: string,
-    body: import("@/lib/payment-review").PaymentReviewInput
+    body: PaymentReviewInput
 ) {
     return apiRequest<{ reviewId: string }>("/api/admin/payment-reconciliation", {
         accessToken,
