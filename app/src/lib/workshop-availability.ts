@@ -11,7 +11,7 @@
  * Stored without a migration in the platform setting "closed_workshop_ids": a JSON array of
  * workshop ids. It is PUBLIC (on PUBLIC_SETTING_KEYS), so client pages read it from the
  * platform settings context with closedWorkshopIdsFromSettings(settings). A missing or
- * malformed value means "nothing closed" (today's behaviour).
+ * malformed value means "nothing closed" only for display; booking checks reject malformed data.
  *
  * Not to be confused with isBookingClosedNow (src/lib/booking-time.ts), the automatic cut-off a
  * few hours before the start. Pure and client-safe.
@@ -26,6 +26,10 @@ export const WORKSHOP_ID_MAX_LENGTH = 120;
 /** The 409 body that hold and order creation return: { code, message }. */
 export const BOOKINGS_CLOSED_CODE = "BOOKINGS_CLOSED";
 export const BOOKINGS_CLOSED_MESSAGE = "Bookings for this workshop are closed.";
+/** Temporary authoritative status-read failure; clients can retry safely. */
+export const BOOKINGS_STATUS_UNAVAILABLE_CODE = "BOOKINGS_STATUS_UNAVAILABLE";
+export const BOOKINGS_STATUS_UNAVAILABLE_MESSAGE =
+    "Could not check whether bookings are open right now. Please try again.";
 /** What cards and pages show instead of seats or a Book button. */
 export const BOOKINGS_CLOSED_LABEL = "Bookings closed";
 

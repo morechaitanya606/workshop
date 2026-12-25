@@ -66,7 +66,7 @@ describe("readClosedWorkshopIds", () => {
         expect(calls).toContainEqual({ op: "maybeSingle", args: [] });
     });
 
-    it("reads a missing row or malformed value as nothing closed", async () => {
+    it("allows a missing row but rejects malformed existing values", async () => {
         const missing = createChainableSupabase({
             platform_settings: [{ data: null, error: null }],
         });
@@ -75,12 +75,24 @@ describe("readClosedWorkshopIds", () => {
             ids: new Set(),
         });
 
-        const malformed = createChainableSupabase({
-            platform_settings: [{ data: { setting_value: { [POTTERY]: true } }, error: null }],
+        for (const value of [{ [POTTERY]: true }, "{", null, [POTTERY, "bad id"]]) {
+            const malformed = createChainableSupabase({
+                platform_settings: [{ data: { setting_value: value }, error: null }],
+            });
+            expect(await readClosedWorkshopIds(malformed.client as never)).toEqual({
+                ok: false,
+                ids: new Set(),
+            });
+        }
+
+        const encoded = createChainableSupabase({
+            platform_settings: [
+                { data: { setting_value: JSON.stringify([POTTERY]) }, error: null },
+            ],
         });
-        expect(await readClosedWorkshopIds(malformed.client as never)).toEqual({
+        expect(await readClosedWorkshopIds(encoded.client as never)).toEqual({
             ok: true,
-            ids: new Set(),
+            ids: new Set([POTTERY]),
         });
     });
 

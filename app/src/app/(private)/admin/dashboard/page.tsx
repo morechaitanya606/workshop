@@ -18,7 +18,7 @@ export default async function AdminDashboardPage() {
     const supabase = await requireAdminSupabaseRscClient("/admin/dashboard");
 
     let stats: AdminDashboardStats = {
-        activeWorkshops: 0,
+        workshopsCreated: 0,
         totalBookedSeats: 0,
         revenue: 0,
         avgRating: "-",
@@ -41,8 +41,8 @@ export default async function AdminDashboardPage() {
 
     const statCards = [
         {
-            label: "Active Workshops",
-            value: String(stats.activeWorkshops),
+            label: "Workshops Created",
+            value: String(stats.workshopsCreated),
             icon: CalendarDays,
             iconClass: "text-terracotta",
             iconBg: "bg-terracotta/10",
@@ -55,7 +55,7 @@ export default async function AdminDashboardPage() {
             iconBg: "bg-emerald-100",
         },
         {
-            label: "Revenue",
+            label: "Confirmed Booking Value",
             value: formatCurrency(stats.revenue),
             icon: IndianRupee,
             iconClass: "text-blue-700",
@@ -77,6 +77,10 @@ export default async function AdminDashboardPage() {
                     Admin Dashboard
                 </p>
                 <h1 className="heading-md">Overview</h1>
+                <p className="text-xs font-inter text-dark-muted mt-2">
+                    Totals cover workshops created since the dashboard reset. Booking value is gross
+                    confirmed-booking value, not net revenue or host payouts.
+                </p>
             </div>
 
             {error ? (

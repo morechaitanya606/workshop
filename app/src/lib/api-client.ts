@@ -1,3 +1,4 @@
+import type { PaymentReviewInput } from "@/lib/payment-review";
 import type { PriceOption, PriceOptionCounts, PriceOptionLine } from "@/lib/price-options";
 import type { Workshop } from "@/lib/data";
 import type { SpecialPageSettings } from "@/lib/special-page";
@@ -1355,6 +1356,8 @@ export function updateAdminWorkshop(
 }
 
 export type AdminStats = {
+    workshopsCreated: number;
+    /** @deprecated Historical alias for workshopsCreated; not currently active workshops. */
     activeWorkshops: number;
     totalBookedSeats: number;
     revenue: number;
@@ -1443,6 +1446,38 @@ export function rejectHostApplication(accessToken: string, applicationId: string
             method: "POST",
             accessToken,
         }
+    );
+}
+
+export type AdminPaymentReconciliation = {
+    payment_id: string;
+    payment_paise: number;
+    refunded_paise: number;
+    missing_capture: boolean;
+    booking_exists: boolean;
+    booking_status: string | null;
+    earning_id: string | null;
+    earning_status: string | null;
+    earning_amount_paise: number | null;
+    earning_fee_paise: number | null;
+    updated_at: string;
+};
+
+export function resolveAdminPaymentReconciliation(
+    accessToken: string,
+    body: PaymentReviewInput
+) {
+    return apiRequest<{ reviewId: string }>("/api/admin/payment-reconciliation", {
+        accessToken,
+        method: "POST",
+        body,
+    });
+}
+
+export function getAdminPaymentReconciliation(accessToken: string) {
+    return apiRequest<{ entries: AdminPaymentReconciliation[] }>(
+        "/api/admin/payment-reconciliation",
+        { accessToken, cache: "no-store" }
     );
 }
 

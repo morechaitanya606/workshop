@@ -6,19 +6,24 @@ import AdminShell from "@/components/admin/AdminShell";
 import {
     createAdminPayout,
     getAdminPayoutBalances,
+    getAdminPaymentReconciliation,
     getAdminPayouts,
     toApiErrorMessage,
     type AdminPayout,
     type AdminPayoutBalance,
+    type AdminPaymentReconciliation,
 } from "@/lib/api-client";
 import { useAuth } from "@/lib/auth-context";
-import { formatCurrency, formatDate } from "@/lib/utils";
+import { formatDate } from "@/lib/utils";
+import PaymentReviewEntry, { formatPayoutCurrency } from "./PaymentReviewEntry";
 
 export default function AdminPayoutsPage() {
     const { session } = useAuth();
 
     const [balances, setBalances] = useState<AdminPayoutBalance[]>([]);
     const [payouts, setPayouts] = useState<AdminPayout[]>([]);
+    const [reconciliation, setReconciliation] = useState<AdminPaymentReconciliation[] | null>(null);
+    const [reconciliationError, setReconciliationError] = useState(false);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState<string | null>(null);
     const [reloadKey, setReloadKey] = useState(0);
@@ -56,7 +61,19 @@ export default function AdminPayoutsPage() {
             }
         };
 
+        const loadReviewQueue = async () => {
+            if (!session?.access_token) return;
+            setReconciliation(null);
+            setReconciliationError(false);
+            try {
+                const result = await getAdminPaymentReconciliation(session.access_token);
+                if (!cancelled) setReconciliation(result.entries);
+            } catch {
+                if (!cancelled) setReconciliationError(true);
+            }
+        };
         void loadPayoutData();
+        void loadReviewQueue();
 
         return () => {
             cancelled = true;
@@ -72,7 +89,7 @@ export default function AdminPayoutsPage() {
         if (!session?.access_token) return;
 
         const confirmation = window.confirm(
-            `Mark ${formatCurrency(balance.availableBalance)} as paid to ${balance.name}?`
+            `Mark ${formatPayoutCurrency(balance.availableBalance)} as paid to ${balance.name}?`
         );
         if (!confirmation) return;
 
@@ -124,6 +141,38 @@ export default function AdminPayoutsPage() {
                 </div>
             )}
 
+            <section className="mb-6 rounded-xl border border-amber-200 bg-amber-50 p-4">
+                <h2 className="font-playfair text-xl font-semibold text-dark">
+                    Payment review queue
+                </h2>
+                <p className="mt-2 text-sm text-dark-muted">
+                    Unresolved captures and refund allocations. Compare against Razorpay and record
+                    the reviewed amounts with an accounting reference. Approving a review adjusts
+                    only the eligible unpaid ledger; no funds are moved by this queue.
+                </p>
+                {reconciliationError ? (
+                    <p role="alert" className="mt-2 text-sm text-red-700">
+                        Payment review queue unavailable. Review provider records manually before
+                        settlement.
+                    </p>
+                ) : reconciliation === null ? (
+                    <p className="mt-2 text-sm">Loading payment review queue…</p>
+                ) : reconciliation.length === 0 ? (
+                    <p className="mt-2 text-sm">No recorded payment review cases.</p>
+                ) : (
+                    <ul className="mt-3 space-y-2 text-sm">
+                        {reconciliation.map((entry) => (
+                            <PaymentReviewEntry
+                                key={`${entry.payment_id}:${entry.updated_at}`}
+                                entry={entry}
+                                accessToken={session?.access_token}
+                                onResolved={() => setReloadKey((prev) => prev + 1)}
+                            />
+                        ))}
+                    </ul>
+                )}
+            </section>
+
             {loading ? (
                 <div className="flex items-center gap-2 text-sm font-inter text-dark-muted">
                     <Loader2 className="w-4 h-4 animate-spin" />
@@ -164,7 +213,7 @@ export default function AdminPayoutsPage() {
                                                 </div>
                                                 <div className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-4 py-2 text-sm font-inter font-semibold text-emerald-900">
                                                     <IndianRupee className="w-4 h-4" />
-                                                    {formatCurrency(balance.availableBalance)}
+                                                    {formatPayoutCurrency(balance.availableBalance)}
                                                 </div>
                                             </div>
 
@@ -229,7 +278,7 @@ export default function AdminPayoutsPage() {
                                                 </p>
                                             </div>
                                             <div className="text-sm font-inter font-semibold text-dark">
-                                                {formatCurrency(Number(payout.amount || 0))}
+                                                {formatPayoutCurrency(Number(payout.amount || 0))}
                                             </div>
                                         </div>
 

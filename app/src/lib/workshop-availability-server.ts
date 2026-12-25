@@ -7,7 +7,7 @@ import type { SupabaseServerClient } from "@/lib/supabase-server";
 import {
     CLOSED_WORKSHOPS_SETTING_KEY,
     closedWorkshopIdsFromSettings,
-    parseClosedWorkshopIds,
+    validateClosedWorkshopIds,
     type ClosedWorkshopsRead,
 } from "@/lib/workshop-availability";
 
@@ -35,7 +35,7 @@ export async function loadClosedWorkshopIds(): Promise<Set<string>> {
  * A fresh (uncached) read, for two kinds of caller. Pass a service client with a request
  * timeout. Never throws; a failed read is { ok: false, ids: empty }.
  * - Hold creation and checkout order creation, which must refuse a new booking at once: there
- *   a failed read counts as nothing closed (today's behaviour), so check only `ids`.
+ *   a failed read refuses new orders; only a missing row means nothing closed.
  * - The admin switch's read-modify-write: hand the whole result to withBookingsClosed, which
  *   refuses (READ_FAILED) when `ok` is false, so a failed read is never written back as an
  *   empty list that would reopen every closed workshop.
@@ -54,7 +54,27 @@ export async function readClosedWorkshopIds(
             Sentry.captureException(error, { tags: { layer: "api", route: "closed_workshops" } });
             return { ok: false, ids: new Set() };
         }
-        return { ok: true, ids: parseClosedWorkshopIds(data?.setting_value ?? null) };
+        if (!data) return { ok: true, ids: new Set() };
+
+        // Unlike public display parsing, authoritative booking checks cannot discard malformed
+        // entries: that might silently reopen an actually closed workshop.
+        const raw: unknown = data.setting_value;
+        let parsed = raw;
+        if (typeof raw === "string") {
+            try {
+                parsed = JSON.parse(raw);
+            } catch {
+                parsed = undefined;
+            }
+        }
+        const validated = validateClosedWorkshopIds(parsed);
+        if (!validated.ok) {
+            Sentry.captureException(new Error("Invalid closed workshops setting"), {
+                tags: { layer: "api", route: "closed_workshops" },
+            });
+            return { ok: false, ids: new Set() };
+        }
+        return { ok: true, ids: new Set(validated.value) };
     } catch (error) {
         Sentry.captureException(error, { tags: { layer: "api", route: "closed_workshops" } });
         return { ok: false, ids: new Set() };

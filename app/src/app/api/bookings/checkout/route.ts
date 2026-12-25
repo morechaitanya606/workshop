@@ -51,6 +51,8 @@ import { autoOfferCoupons, loadOfferCoupons, type OfferCouponsResult } from "@/l
 import {
     BOOKINGS_CLOSED_CODE,
     BOOKINGS_CLOSED_MESSAGE,
+    BOOKINGS_STATUS_UNAVAILABLE_CODE,
+    BOOKINGS_STATUS_UNAVAILABLE_MESSAGE,
     isBookingClosed,
 } from "@/lib/workshop-availability";
 import { readClosedWorkshopIds } from "@/lib/workshop-availability-server";
@@ -1205,8 +1207,7 @@ export async function POST(request: NextRequest) {
             const typedCode = payload.couponCode ? payload.couponCode.trim().toUpperCase() : null;
 
             // Independent reads, side by side. A failed or slow read of the "Bookings closed"
-            // list means nothing closed (today's behaviour). The offers read is different: see
-            // the price check below.
+            // list refuses the new order (without touching an existing hold).
             const [closed, offerCoupons, typedRead] = await Promise.all([
                 withinDeadline(readClosedWorkshopIds(serviceClient), () => ({
                     ok: false,
@@ -1259,6 +1260,16 @@ export async function POST(request: NextRequest) {
                 return checkoutRefusal(
                     "We could not check the current price right now. Please try again.",
                     PRICE_CHECK_FAILED_CODE,
+                    503
+                );
+            }
+
+            // Preserve the existing price-refusal contract if both independent checks fail.
+            // An unavailable closure check still refuses every new order before any charge.
+            if (!closed.ok) {
+                return checkoutRefusal(
+                    BOOKINGS_STATUS_UNAVAILABLE_MESSAGE,
+                    BOOKINGS_STATUS_UNAVAILABLE_CODE,
                     503
                 );
             }
