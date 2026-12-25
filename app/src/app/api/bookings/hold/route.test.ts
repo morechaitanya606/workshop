@@ -502,7 +502,7 @@ describe("POST /api/bookings/hold", () => {
         expect(serviceClient.rpc).not.toHaveBeenCalled();
     });
 
-    it("keeps bookings open when the closed-list read outlives its deadline", async () => {
+    it("refuses a new hold when the closed-list read outlives its deadline", async () => {
         // Only the timers are faked: the request body is still read for real.
         vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
         try {
@@ -519,11 +519,9 @@ describe("POST /api/bookings/hold", () => {
             const response = await pending;
 
             expect(settled).toBe(true);
-            expect(response.status).toBe(200);
-            expect(serviceClient.rpc).toHaveBeenCalledWith(
-                "create_booking_hold",
-                expect.objectContaining({ p_workshop_id: "workshop-1" })
-            );
+            expect(response.status).toBe(503);
+            expect((await response.json()).code).toBe("BOOKINGS_STATUS_UNAVAILABLE");
+            expect(serviceClient.rpc).not.toHaveBeenCalled();
         } finally {
             vi.useRealTimers();
         }
@@ -532,15 +530,22 @@ describe("POST /api/bookings/hold", () => {
     it.each([
         { name: "a failed read", closedRead: { data: null, error: { message: "boom" } } },
         { name: "a malformed setting", closedRead: { data: { setting_value: "{" }, error: null } },
-        {
-            name: "another workshop closed",
-            closedRead: { data: { setting_value: ["other-workshop"] }, error: null },
-        },
-    ])("keeps bookings open on $name", async ({ closedRead }) => {
+    ])("refuses a new hold on $name", async ({ closedRead }) => {
         const serviceClient = closedListFixture(closedRead);
 
         const response = await POST(holdRequest());
 
+        expect(response.status).toBe(503);
+        expect((await response.json()).code).toBe("BOOKINGS_STATUS_UNAVAILABLE");
+        expect(serviceClient.rpc).not.toHaveBeenCalled();
+    });
+
+    it("keeps bookings open if only another workshop is closed", async () => {
+        const serviceClient = closedListFixture({
+            data: { setting_value: ["other-workshop"] },
+            error: null,
+        });
+        const response = await POST(holdRequest());
         expect(response.status).toBe(200);
         expect(serviceClient.rpc).toHaveBeenCalledWith(
             "create_booking_hold",

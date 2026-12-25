@@ -85,12 +85,12 @@ function confirmedBookingRow(overrides: Record<string, unknown> = {}) {
     };
 }
 
-function webhookRequest(body: unknown, eventId = `evt_${Math.random()}`) {
+function webhookRequest(body: unknown, eventId: string | null = `evt_${Math.random()}`) {
     return new Request("http://localhost/api/payments/razorpay/webhook", {
         method: "POST",
         headers: {
             "x-razorpay-signature": "sig",
-            "x-razorpay-event-id": eventId,
+            ...(eventId ? { "x-razorpay-event-id": eventId } : {}),
         },
         body: JSON.stringify(body),
     });
@@ -200,6 +200,15 @@ describe("POST /api/payments/razorpay/webhook", () => {
             client: serviceClient as never,
         });
 
+        const fetchPayment = vi.fn().mockResolvedValue({
+            id: "pay_1",
+            status: "captured",
+            amount: 189900,
+            amount_refunded: 0,
+        });
+        vi.mocked(getRazorpayServerClient).mockReturnValue({
+            payments: { fetch: fetchPayment },
+        } as never);
         const response = await POST(
             webhookRequest({
                 event: "payment.captured",
@@ -216,6 +225,14 @@ describe("POST /api/payments/razorpay/webhook", () => {
         );
 
         expect(response.status).toBe(200);
+        expect(fetchPayment).toHaveBeenCalledWith("pay_1");
+        expect(serviceClient.rpc).toHaveBeenCalledWith("record_payment_reconciliation", {
+            p_payment_id: "pay_1",
+            p_payment_paise: 189900,
+            p_refunded_paise: 0,
+            p_missing_capture: true,
+            p_apply_refund: true,
+        });
         expect(await response.json()).toEqual({ received: true, bookingMissing: true });
         // The 200 is what stops Razorpay retrying; the claim is released anyway so an
         // operator who fixes the cause later can still replay the event.
@@ -277,6 +294,17 @@ describe("POST /api/payments/razorpay/webhook", () => {
             client: serviceClient as never,
         });
 
+        vi.mocked(getRazorpayServerClient).mockReturnValue({
+            payments: {
+                fetch: vi.fn().mockResolvedValue({
+                    id: "pay_1",
+                    amount: 189900,
+                    amount_refunded: 189900,
+                    status: "refunded",
+                }),
+            },
+        } as never);
+
         const response = await POST(
             webhookRequest({
                 event: "payment.captured",
@@ -296,6 +324,38 @@ describe("POST /api/payments/razorpay/webhook", () => {
         expect(await response.json()).toEqual({ received: true, bookingMissing: true });
         // Nothing happened, so the event stays replayable.
         expect(releaseIdempotencyKey).toHaveBeenCalledWith("razorpay-webhook", expect.any(String));
+    });
+
+    it("does not acknowledge an orphan capture if provider lookup or durable recording fails", async () => {
+        const serviceClient = {
+            from: vi.fn(() => createChain({ data: [], error: null })),
+            rpc: vi.fn().mockResolvedValue({ data: null, error: { message: "database down" } }),
+        };
+        vi.mocked(requireSupabaseService).mockReturnValue({
+            ok: true,
+            client: serviceClient as never,
+        });
+        const requestBody = {
+            event: "payment.captured",
+            payload: {
+                payment: {
+                    entity: { id: "pay_1", created_at: Math.floor(Date.now() / 1000) - 3600 },
+                },
+            },
+        };
+        const fetch = vi.fn().mockResolvedValue({ id: "pay_1", status: "unknown" });
+        vi.mocked(getRazorpayServerClient).mockReturnValue({ payments: { fetch } } as never);
+        expect((await POST(webhookRequest(requestBody))).status).toBe(500);
+        expect(serviceClient.rpc).not.toHaveBeenCalled();
+        fetch.mockResolvedValue({
+            id: "pay_1",
+            status: "captured",
+            amount: 1000,
+            amount_refunded: 0,
+        });
+        expect((await POST(webhookRequest(requestBody))).status).toBe(500);
+        expect(serviceClient.rpc).toHaveBeenCalledTimes(1);
+        expect(markIdempotencyKeyProcessed).not.toHaveBeenCalled();
     });
 
     it("never cancels a confirmed booking on a late payment.failed", async () => {
@@ -406,8 +466,12 @@ describe("POST /api/payments/razorpay/webhook", () => {
 
         expect(response.status).toBe(200);
         expect(serviceClient.rpc).toHaveBeenCalledTimes(1);
-        expect(serviceClient.rpc).toHaveBeenCalledWith("refund_booking", {
+        expect(serviceClient.rpc).toHaveBeenCalledWith("record_payment_reconciliation", {
             p_payment_id: "pay_1",
+            p_payment_paise: 189900,
+            p_refunded_paise: 189900,
+            p_missing_capture: false,
+            p_apply_refund: true,
         });
         // The route no longer restores seats or touches the earning itself.
         expect(serviceClient.rpc).not.toHaveBeenCalledWith(
@@ -498,7 +562,13 @@ describe("POST /api/payments/razorpay/webhook", () => {
 
         expect(response.status).toBe(200);
         expect(fetchPayment).toHaveBeenCalledWith("pay_1");
-        expect(serviceClient.rpc).not.toHaveBeenCalled();
+        expect(serviceClient.rpc).toHaveBeenCalledWith("record_payment_reconciliation", {
+            p_payment_id: "pay_1",
+            p_payment_paise: 189900,
+            p_refunded_paise: 50000,
+            p_missing_capture: false,
+            p_apply_refund: true,
+        });
     });
 
     it("treats a refund as full when Razorpay reports the payment as refunded", async () => {
@@ -522,8 +592,12 @@ describe("POST /api/payments/razorpay/webhook", () => {
         );
 
         expect(response.status).toBe(200);
-        expect(serviceClient.rpc).toHaveBeenCalledWith("refund_booking", {
+        expect(serviceClient.rpc).toHaveBeenCalledWith("record_payment_reconciliation", {
             p_payment_id: "pay_1",
+            p_payment_paise: 189900,
+            p_refunded_paise: 189900,
+            p_missing_capture: false,
+            p_apply_refund: true,
         });
     });
 
@@ -573,7 +647,46 @@ describe("POST /api/payments/razorpay/webhook", () => {
 
         expect(response.status).toBe(200);
         expect(earningsChain.update).not.toHaveBeenCalled();
-        expect(serviceClient.rpc).not.toHaveBeenCalled();
+        expect(serviceClient.rpc).toHaveBeenCalledWith("record_payment_reconciliation", {
+            p_payment_id: "pay_1",
+            p_payment_paise: 189900,
+            p_refunded_paise: 50000,
+            p_missing_capture: false,
+            p_apply_refund: true,
+        });
+    });
+
+    it("uses distinct refund IDs even without an explicit webhook event ID", async () => {
+        refundServiceClient({ rpcResult: { data: [], error: null } });
+        for (const id of ["refund_1", "refund_2"]) {
+            const res = await POST(
+                webhookRequest(
+                    {
+                        event: "refund.processed",
+                        payload: {
+                            payment: {
+                                entity: { id: "pay_1", amount: 1000, amount_refunded: 500 },
+                            },
+                            refund: { entity: { id, payment_id: "pay_1", amount: 250 } },
+                        },
+                    },
+                    null
+                )
+            );
+            expect(res.status).toBe(200);
+        }
+        expect(claimIdempotencyLease).toHaveBeenNthCalledWith(
+            1,
+            "razorpay-webhook",
+            "refund.processed:refund_1",
+            expect.anything()
+        );
+        expect(claimIdempotencyLease).toHaveBeenNthCalledWith(
+            2,
+            "razorpay-webhook",
+            "refund.processed:refund_2",
+            expect.anything()
+        );
     });
 
     /**

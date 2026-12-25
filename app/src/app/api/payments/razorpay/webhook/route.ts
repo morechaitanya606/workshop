@@ -49,6 +49,7 @@ type RazorpayWebhookPayload = {
         };
         refund?: {
             entity?: {
+                id?: string;
                 payment_id?: string;
                 /** Paise refunded by THIS refund event. */
                 amount?: number;
@@ -294,19 +295,38 @@ type RefundBookingRpcRow = {
 };
 
 /**
- * Full refund of every confirmed booking on a payment, in one database transaction.
- *
- * refund_booking (20261001110200) flips confirmed -> refunded, reverses the host's unpaid
- * earning and restores the seats together, and only the call that performs the transition
- * gets rows back -- so a second refund event restores nothing, and a failure anywhere rolls
- * the status flip back instead of stranding seats. Errors are thrown so the claim is
- * released and Razorpay redelivers.
+ * Persist a verified provider observation before acknowledging a webhook. Full refunds
+ * use refund_booking (20261001110200) inside the same transaction: confirmed -> refunded,
+ * reverse unpaid earnings and restore seats together. Partial refunds hold unpaid earnings
+ * for review. Errors are thrown so the claim is released and Razorpay redelivers.
  */
-async function refundBookingsForPayment(serviceClient: SupabaseServerClient, paymentId: string) {
+async function recordPaymentObservation(
+    serviceClient: SupabaseServerClient,
+    paymentId: string,
+    paymentPaise: number,
+    refundedPaise: number,
+    missingCapture: boolean,
+    applyRefund: boolean
+) {
+    if (
+        !Number.isSafeInteger(paymentPaise) ||
+        paymentPaise <= 0 ||
+        !Number.isSafeInteger(refundedPaise) ||
+        refundedPaise < 0 ||
+        refundedPaise > paymentPaise
+    ) {
+        throw new Error("Invalid provider payment or cumulative refund amount.");
+    }
     const { data, error } = await callUntypedRpc<RefundBookingRpcRow[]>(
         serviceClient,
-        "refund_booking",
-        { p_payment_id: paymentId }
+        "record_payment_reconciliation",
+        {
+            p_payment_id: paymentId,
+            p_payment_paise: paymentPaise,
+            p_refunded_paise: refundedPaise,
+            p_missing_capture: missingCapture,
+            p_apply_refund: applyRefund,
+        }
     );
 
     if (error) {
@@ -350,6 +370,9 @@ async function refundBookingsForPayment(serviceClient: SupabaseServerClient, pay
  */
 async function isFullRefundEvent(event: RazorpayWebhookPayload, paymentId: string) {
     const eventPayment = event.payload?.payment?.entity;
+    if (eventPayment?.id && eventPayment.id !== paymentId) {
+        throw new Error("Refund event payment ID mismatch.");
+    }
     const refundedPaise = Number(event.payload?.refund?.entity?.amount ?? 0);
 
     let paymentPaise = Number(eventPayment?.amount ?? 0);
@@ -364,13 +387,14 @@ async function isFullRefundEvent(event: RazorpayWebhookPayload, paymentId: strin
             getRazorpayServerClient().payments.fetch(paymentId)
         );
         paymentPaise = Number(payment?.amount ?? 0);
-        totalRefundedPaise = Number(payment?.amount_refunded ?? 0);
+        totalRefundedPaise = Number(payment?.amount_refunded ?? Number.NaN);
         paymentStatus = String(payment?.status || "").toLowerCase();
     }
 
     const isFull =
         paymentStatus === "refunded" || (paymentPaise > 0 && totalRefundedPaise >= paymentPaise);
 
+    if (isFull && paymentStatus === "refunded") totalRefundedPaise = paymentPaise;
     return { isFull, refundedPaise, paymentPaise, totalRefundedPaise };
 }
 
@@ -551,12 +575,13 @@ function buildWebhookIdempotencyKey(
     if (explicitEventId) return explicitEventId;
 
     const paymentId = payload.payload?.payment?.entity?.id;
-    const refundPaymentId = payload.payload?.refund?.entity?.payment_id;
-    if (payload.event && paymentId) {
+    const refundId = payload.payload?.refund?.entity?.id;
+    // Multiple refund events may apply to one payment. Prefer the refund's own ID;
+    // if absent, hash the full signed payload instead of treating the payment as the refund.
+    if (payload.event?.startsWith("refund.")) {
+        if (refundId) return `${payload.event}:${refundId}`;
+    } else if (payload.event && paymentId) {
         return `${payload.event}:${paymentId}`;
-    }
-    if (payload.event && refundPaymentId) {
-        return `${payload.event}:${refundPaymentId}`;
     }
 
     const hash = createHash("sha256").update(rawBody).digest("hex");
@@ -647,7 +672,7 @@ export async function POST(request: Request) {
                 throw confirmError;
             }
 
-            const confirmedBookings = await loadBookingsByPaymentId(serviceClient, paymentId);
+            let confirmedBookings = await loadBookingsByPaymentId(serviceClient, paymentId);
 
             // Checkout captures before it inserts, so this event can legitimately arrive
             // before the booking exists. Claiming the idempotency key and ACKing anyway
@@ -662,10 +687,34 @@ export async function POST(request: Request) {
                     return jsonError("Booking not persisted yet; retry later.", 503);
                 }
 
+                const payment = await withRazorpayTimeout(() =>
+                    getRazorpayServerClient().payments.fetch(paymentId)
+                );
+                if (payment.id !== paymentId) throw new Error("Provider payment ID mismatch.");
+                const providerStatus = String(payment.status || "").toLowerCase();
+                if (providerStatus !== "captured" && providerStatus !== "refunded") {
+                    throw new Error("Capture reconciliation: provider status not final.");
+                }
+                const paymentPaise = Number(payment.amount);
+                const refundedPaise =
+                    providerStatus === "refunded"
+                        ? paymentPaise
+                        : Number(payment.amount_refunded ?? Number.NaN);
+                // Never automatically issue money movement on the webhook: checkout may
+                // have completed concurrently. Persist the verified amount before ACK.
+                await recordPaymentObservation(
+                    serviceClient,
+                    paymentId,
+                    paymentPaise,
+                    refundedPaise,
+                    true,
+                    true
+                );
+
                 Sentry.captureMessage(
-                    "Razorpay payment.captured has no booking after the retry window; capture may be stranded.",
+                    "Razorpay payment.captured has no booking after the retry window; reconciliation recorded.",
                     {
-                        level: "error",
+                        level: refundedPaise === paymentPaise ? "info" : "error",
                         tags: {
                             layer: "payments",
                             provider: "razorpay",
@@ -676,13 +725,13 @@ export async function POST(request: Request) {
                     }
                 );
 
-                // No side effects ran on this path, and the 200 is what stops Razorpay
-                // retrying. Holding the claim as well would make the event unreplayable:
-                // claimInDatabase writes a permanent row (the 24h TTL reaches only the
-                // in-memory store), so an operator who fixed the cause later could never
-                // redeliver it.
-                await releaseIdempotencyKey("razorpay-webhook", idempotencyKey);
-                return NextResponse.json({ received: true, bookingMissing: true });
+                // The durable reconciliation row now survives webhook retry expiry.
+                // Release the event claim so an operator can replay after investigation.
+                confirmedBookings = await loadBookingsByPaymentId(serviceClient, paymentId);
+                if (!confirmedBookings.length) {
+                    await releaseIdempotencyKey("razorpay-webhook", idempotencyKey);
+                    return NextResponse.json({ received: true, bookingMissing: true });
+                }
             }
 
             const freshlyConfirmedBookings = confirmedBookings.filter(
@@ -754,22 +803,35 @@ export async function POST(request: Request) {
             const { isFull, refundedPaise, paymentPaise, totalRefundedPaise } =
                 await isFullRefundEvent(event, refundPaymentId);
 
+            if (refundedPaise > 0 && totalRefundedPaise < refundedPaise) {
+                throw new Error("Provider has not confirmed the cumulative refund yet.");
+            }
+            await recordPaymentObservation(
+                serviceClient,
+                refundPaymentId,
+                paymentPaise,
+                totalRefundedPaise,
+                false,
+                true
+            );
+
             if (!isFull) {
-                Sentry.captureMessage("Partial Razorpay refund recorded; booking left intact.", {
-                    level: "info",
-                    tags: { layer: "payments", provider: "razorpay" },
-                    extra: {
-                        refundPaymentId,
-                        refundedPaise,
-                        paymentPaise,
-                        totalRefundedPaise,
-                    },
-                });
+                Sentry.captureMessage(
+                    "Partial Razorpay refund recorded; unpaid earnings held for review.",
+                    {
+                        level: "info",
+                        tags: { layer: "payments", provider: "razorpay" },
+                        extra: {
+                            refundPaymentId,
+                            refundedPaise,
+                            paymentPaise,
+                            totalRefundedPaise,
+                        },
+                    }
+                );
             } else {
                 // Status flip, host-credit reversal and seat restore are ONE transaction in
                 // the database; it throws on any failure so the event is retried whole.
-                await refundBookingsForPayment(serviceClient, refundPaymentId);
-
                 const refundedBookings = await loadBookingsByPaymentId(
                     serviceClient,
                     refundPaymentId

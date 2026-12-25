@@ -24,32 +24,38 @@ import {
 import {
     BOOKINGS_CLOSED_CODE,
     BOOKINGS_CLOSED_MESSAGE,
+    BOOKINGS_STATUS_UNAVAILABLE_CODE,
+    BOOKINGS_STATUS_UNAVAILABLE_MESSAGE,
     isBookingClosed,
+    type ClosedWorkshopsRead,
 } from "@/lib/workshop-availability";
 import { readClosedWorkshopIds } from "@/lib/workshop-availability-server";
 
 const HOLD_DURATION_MINUTES = BOOKING_HOLD_MINUTES;
 
-/** The "Bookings closed" read must never hold a booking up: past this it counts as open. */
+/** The "Bookings closed" read must never hold a booking up: past this refuse the new hold (retryable). */
 const CLOSED_READ_DEADLINE_MS = 3000;
 
 /**
  * The admin "Bookings closed" list, read fresh (an admin switch takes effect at once, not when
- * a cache expires). A failed read, or one slower than CLOSED_READ_DEADLINE_MS, counts as
- * nothing closed: today's behaviour.
+ * a cache expires). A failed read, or one slower than CLOSED_READ_DEADLINE_MS, refuses the
+ * new hold rather than assuming a closed workshop is open.
  */
 async function readClosedWorkshopIdsWithinDeadline(
     serviceClient: SupabaseServerClient
-): Promise<ReadonlySet<string>> {
+): Promise<ClosedWorkshopsRead> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
         const read = await Promise.race([
             readClosedWorkshopIds(serviceClient),
-            new Promise<{ ids: ReadonlySet<string> }>((resolve) => {
-                timer = setTimeout(() => resolve({ ids: new Set() }), CLOSED_READ_DEADLINE_MS);
+            new Promise<ClosedWorkshopsRead>((resolve) => {
+                timer = setTimeout(
+                    () => resolve({ ok: false, ids: new Set() }),
+                    CLOSED_READ_DEADLINE_MS
+                );
             }),
         ]);
-        return read.ids;
+        return read;
     } finally {
         if (timer !== undefined) clearTimeout(timer);
     }
@@ -304,7 +310,18 @@ export async function POST(request: NextRequest) {
         // The admin switched this workshop's bookings off. This route is also the re-hold, so
         // a customer already on the booking page cannot start a new payment window either;
         // an order created before the switch is still confirmed by checkout.
-        if (isBookingClosed(workshopId, closedWorkshopIds)) {
+        if (!closedWorkshopIds.ok) {
+            return NextResponse.json(
+                {
+                    error: BOOKINGS_STATUS_UNAVAILABLE_MESSAGE,
+                    message: BOOKINGS_STATUS_UNAVAILABLE_MESSAGE,
+                    code: BOOKINGS_STATUS_UNAVAILABLE_CODE,
+                    details: { code: BOOKINGS_STATUS_UNAVAILABLE_CODE },
+                },
+                { status: 503 }
+            );
+        }
+        if (isBookingClosed(workshopId, closedWorkshopIds.ids)) {
             return bookingsClosedResponse();
         }
 

@@ -6,10 +6,12 @@ import AdminShell from "@/components/admin/AdminShell";
 import {
     createAdminPayout,
     getAdminPayoutBalances,
+    getAdminPaymentReconciliation,
     getAdminPayouts,
     toApiErrorMessage,
     type AdminPayout,
     type AdminPayoutBalance,
+    type AdminPaymentReconciliation,
 } from "@/lib/api-client";
 import { useAuth } from "@/lib/auth-context";
 import { formatCurrency, formatDate } from "@/lib/utils";
@@ -19,6 +21,8 @@ export default function AdminPayoutsPage() {
 
     const [balances, setBalances] = useState<AdminPayoutBalance[]>([]);
     const [payouts, setPayouts] = useState<AdminPayout[]>([]);
+    const [reconciliation, setReconciliation] = useState<AdminPaymentReconciliation[] | null>(null);
+    const [reconciliationError, setReconciliationError] = useState(false);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState<string | null>(null);
     const [reloadKey, setReloadKey] = useState(0);
@@ -56,7 +60,19 @@ export default function AdminPayoutsPage() {
             }
         };
 
+        const loadReviewQueue = async () => {
+            if (!session?.access_token) return;
+            setReconciliation(null);
+            setReconciliationError(false);
+            try {
+                const result = await getAdminPaymentReconciliation(session.access_token);
+                if (!cancelled) setReconciliation(result.entries);
+            } catch {
+                if (!cancelled) setReconciliationError(true);
+            }
+        };
         void loadPayoutData();
+        void loadReviewQueue();
 
         return () => {
             cancelled = true;
@@ -123,6 +139,40 @@ export default function AdminPayoutsPage() {
                     </div>
                 </div>
             )}
+
+            <section className="mb-6 rounded-xl border border-amber-200 bg-amber-50 p-4">
+                <h2 className="font-playfair text-xl font-semibold text-dark">
+                    Payment review queue
+                </h2>
+                <p className="mt-2 text-sm text-dark-muted">
+                    Unresolved captures and refund allocations. Compare against Razorpay before
+                    recording a payout or refund. No funds are moved by this queue.
+                </p>
+                {reconciliationError ? (
+                    <p role="alert" className="mt-2 text-sm text-red-700">
+                        Payment review queue unavailable. Review provider records manually before
+                        settlement.
+                    </p>
+                ) : reconciliation === null ? (
+                    <p className="mt-2 text-sm">Loading payment review queue…</p>
+                ) : reconciliation.length === 0 ? (
+                    <p className="mt-2 text-sm">No recorded payment review cases.</p>
+                ) : (
+                    <ul className="mt-3 space-y-2 text-sm">
+                        {reconciliation.map((entry) => (
+                            <li
+                                key={entry.payment_id}
+                                className="break-words rounded-lg bg-white p-3"
+                            >
+                                <strong>{entry.payment_id}</strong> · captured{" "}
+                                {formatCurrency(Number(entry.payment_paise) / 100)} · refunded{" "}
+                                {formatCurrency(Number(entry.refunded_paise) / 100)} ·
+                                {entry.booking_exists ? " Booking found" : " No booking found"}
+                            </li>
+                        ))}
+                    </ul>
+                )}
+            </section>
 
             {loading ? (
                 <div className="flex items-center gap-2 text-sm font-inter text-dark-muted">

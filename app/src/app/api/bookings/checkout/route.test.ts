@@ -1638,12 +1638,9 @@ describe("POST /api/bookings/checkout", () => {
         expect(razorpay.orders.create).not.toHaveBeenCalled();
     });
 
-    it("treats malformed settings as no offers and nothing closed", async () => {
+    it("treats malformed offer settings as no offers", async () => {
         const { razorpay } = orderFixture({
-            settings: [
-                setting("coupon_offers", "{not json"),
-                setting("closed_workshop_ids", "workshop-1"),
-            ],
+            settings: [setting("coupon_offers", "{not json"), setting("closed_workshop_ids", [])],
             coupons: [couponRow()],
         });
 
@@ -1667,8 +1664,7 @@ describe("POST /api/bookings/checkout", () => {
         expect(razorpay.orders.create).toHaveBeenCalledTimes(1);
     });
 
-    it("still takes the order when only the closed list cannot be read", async () => {
-        // A failed read of the Bookings-closed list counts as nothing closed, as at hold creation.
+    it("refuses the new order when only the closed list cannot be read", async () => {
         const { razorpay } = orderFixture({
             settings: [offersSetting({ [AUTO_ID]: { visibility: "auto" } })],
             coupons: [couponRow()],
@@ -1678,9 +1674,40 @@ describe("POST /api/bookings/checkout", () => {
         const response = await POST(orderRequest());
         const body = await response.json();
 
-        expect(response.status).toBe(200);
-        expect(body.quote).toMatchObject({ couponId: AUTO_ID, total: 1899 });
-        expect(razorpay.orders.create).toHaveBeenCalledTimes(1);
+        expect(response.status).toBe(503);
+        expect(body.code).toBe("BOOKINGS_STATUS_UNAVAILABLE");
+        expect(razorpay.orders.create).not.toHaveBeenCalled();
+    });
+
+    it("refuses new orders on malformed closed settings", async () => {
+        const { razorpay } = orderFixture({
+            settings: [setting("closed_workshop_ids", "workshop-1")],
+        });
+        const response = await POST(orderRequest());
+        expect(response.status).toBe(503);
+        expect((await response.json()).code).toBe("BOOKINGS_STATUS_UNAVAILABLE");
+        expect(razorpay.orders.create).not.toHaveBeenCalled();
+    });
+
+    it("refuses new orders when the closed-list read outlives its deadline", async () => {
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        try {
+            const { razorpay } = orderFixture({ hangingSettingKeys: ["closed_workshop_ids"] });
+            let settled = false;
+            const pending = POST(orderRequest()).finally(() => {
+                settled = true;
+            });
+            for (let step = 0; step < 40 && !settled; step += 1) {
+                await vi.advanceTimersByTimeAsync(500);
+            }
+            expect(settled).toBe(true);
+            const response = await pending;
+            expect(response.status).toBe(503);
+            expect((await response.json()).code).toBe("BOOKINGS_STATUS_UNAVAILABLE");
+            expect(razorpay.orders.create).not.toHaveBeenCalled();
+        } finally {
+            vi.useRealTimers();
+        }
     });
 
     /**
@@ -2011,20 +2038,23 @@ describe("POST /api/bookings/checkout", () => {
         );
     });
 
-    it("still confirms an order created before the admin closed bookings", async () => {
-        const { serviceClient, refund } = confirmationFixture({
-            settings: [setting("closed_workshop_ids", ["workshop-1"])],
-        });
+    it.each([{ closedSetting: ["workshop-1"] }, { closedSetting: "{" }])(
+        "still confirms an existing order when closed settings are $closedSetting",
+        async ({ closedSetting }) => {
+            const { serviceClient, refund } = confirmationFixture({
+                settings: [setting("closed_workshop_ids", closedSetting)],
+            });
 
-        const response = await POST(confirmationRequest());
-        const body = await response.json();
+            const response = await POST(confirmationRequest());
+            const body = await response.json();
 
-        expect(response.status).toBe(200);
-        expect(body.mode).toBe("confirmed");
-        expect(refund).not.toHaveBeenCalled();
-        expect(serviceClient.rpc).toHaveBeenCalledWith(
-            "confirm_booking_from_hold",
-            expect.anything()
-        );
-    });
+            expect(response.status).toBe(200);
+            expect(body.mode).toBe("confirmed");
+            expect(refund).not.toHaveBeenCalled();
+            expect(serviceClient.rpc).toHaveBeenCalledWith(
+                "confirm_booking_from_hold",
+                expect.anything()
+            );
+        }
+    );
 });

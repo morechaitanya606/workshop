@@ -1355,6 +1355,8 @@ export function updateAdminWorkshop(
 }
 
 export type AdminStats = {
+    workshopsCreated: number;
+    /** @deprecated Historical alias for workshopsCreated; not currently active workshops. */
     activeWorkshops: number;
     totalBookedSeats: number;
     revenue: number;
@@ -1443,6 +1445,22 @@ export function rejectHostApplication(accessToken: string, applicationId: string
             method: "POST",
             accessToken,
         }
+    );
+}
+
+export type AdminPaymentReconciliation = {
+    payment_id: string;
+    payment_paise: number;
+    refunded_paise: number;
+    missing_capture: boolean;
+    booking_exists: boolean;
+    updated_at: string;
+};
+
+export function getAdminPaymentReconciliation(accessToken: string) {
+    return apiRequest<{ entries: AdminPaymentReconciliation[] }>(
+        "/api/admin/payment-reconciliation",
+        { accessToken, cache: "no-store" }
     );
 }
 
